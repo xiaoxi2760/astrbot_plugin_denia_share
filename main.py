@@ -804,10 +804,14 @@ class DeniaSharePlugin(Star):
         """无可解析平台时按需截图兜底（默认关闭）。"""
         if not self._screenshot_fallback or self._has_json_component(event):
             return
-        url = self._first_url(event)
-        if not url or self._match_parser(url) is not None:
+        urls = list(dict.fromkeys(URL_PATTERN.findall(event.message_str or "")))
+        # 内置处理器匹配正文；自定义处理器逐条匹配 URL。必须给整条
+        # 消息里的解析让路，不依赖网络解析成功与否，也不影响手动 /shot。
+        if not urls or self._match_builtin_parser((event.message_str or "").strip()) is not None:
             return
-        async for r in self._do_screenshot(event, url):
+        if any(self._match_parser(url) is not None for url in urls):
+            return
+        async for r in self._do_screenshot(event, urls[0]):
             yield r
 
     @filter.command("pixiv")
