@@ -447,6 +447,10 @@ _HOST_TRACKING_PARAMS: dict[str, frozenset[str]] = {
         "xhsshare", "appuid", "apptime", "share_id", "shareredid",
         "share_from", "xsec_source",
     }),
+    "rednote.com": frozenset({
+        "xhsshare", "appuid", "apptime", "share_id", "shareredid",
+        "share_from", "xsec_source",
+    }),
     "douyin.com": frozenset({
         "previous_page", "share_token", "enter_from",
     }),

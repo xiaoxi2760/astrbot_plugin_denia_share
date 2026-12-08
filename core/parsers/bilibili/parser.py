@@ -124,14 +124,14 @@ class BilibiliParser(BaseParser):
         return await self.parse_with_redirect(url)
 
     @handle("BV", r"^(?P<bvid>BV[0-9a-zA-Z]{10})(?:\s)?(?P<page_num>\d{1,3})?$")
-    @handle("/BV", r"bilibili\.com(?:/video)?/(?P<bvid>BV[0-9A-Za-z]{10})(?:.*?[?&]p=(?P<page_num>\d{1,3}))?")
+    @handle("/BV", r"bilibili\.com(?:/zh-Hans)?(?:/video)?/(?P<bvid>BV[0-9A-Za-z]{10})(?:.*?(?:[?&]|&amp;)p=(?P<page_num>\d{1,3}))?")
     async def _parse_bv(self, searched: re.Match[str]):
         bvid = str(searched.group("bvid"))
         page_num = int(searched.group("page_num") or 1)
         return await self.parse_video(bvid=bvid, page_num=page_num)
 
     @handle("av", r"^av(?P<avid>\d{6,})(?:\s)?(?P<page_num>\d{1,3})?$")
-    @handle("/av", r"bilibili\.com(?:/video)?/av(?P<avid>\d{6,})(?:.*?[?&]p=(?P<page_num>\d{1,3}))?")
+    @handle("/av", r"bilibili\.com(?:/zh-Hans)?(?:/video)?/av(?P<avid>\d{6,})(?:.*?(?:[?&]|&amp;)p=(?P<page_num>\d{1,3}))?")
     async def _parse_av(self, searched: re.Match[str]):
         avid = int(searched.group("avid"))
         page_num = int(searched.group("page_num") or 1)
@@ -483,6 +483,7 @@ class BilibiliParser(BaseParser):
         from astrbot.api import logger
 
         from .fallback import fetch_streams
+        from .fallback.buvid import BuvidProvider, merge_cookie_header
         from .fallback.streams import quality_label, stream_meta
         from .fallback.wbi import WbiKeyProvider
         from .fallback.fetch import fetch_single_file
@@ -497,6 +498,15 @@ class BilibiliParser(BaseParser):
         except (TypeError, ValueError):
             max_qn = 0
 
+        effective_cookie = cookie_header
+        if not effective_cookie:
+            buvid_provider = getattr(self, "_fallback_buvid_provider", None)
+            if buvid_provider is None:
+                buvid_provider = BuvidProvider(lambda: self.new_client())
+                self._fallback_buvid_provider = buvid_provider
+            visitor_cookie = await buvid_provider.get(headers=self.headers)
+            effective_cookie = merge_cookie_header(cookie_header, visitor_cookie)
+
         try:
             if getattr(self, "_fallback_key_provider", None) is None:
                 self._fallback_key_provider = WbiKeyProvider(lambda: self.new_client())
@@ -505,7 +515,7 @@ class BilibiliParser(BaseParser):
                 bvid,
                 cid,
                 headers=self.headers,
-                cookie_header=cookie_header,
+                cookie_header=effective_cookie,
                 codec_preference=get_config().BILI_CODEC,
                 max_qn=max_qn,
                 key_provider=self._fallback_key_provider,
@@ -528,7 +538,8 @@ class BilibiliParser(BaseParser):
             try:
                 pair, raw = await fetch_single_file(
                     lambda: self.new_client(), bvid, cid,
-                    headers=self.headers, cookie_header=cookie_header,
+                    headers=self.headers, cookie_header=effective_cookie,
+                    key_provider=self._fallback_key_provider,
                 )
             except Exception:
                 pair, raw = None, {}
@@ -1008,6 +1019,24 @@ class BilibiliParser(BaseParser):
         )
         return url, [u for u in backups if u]
 
+    @staticmethod
+    def _normalize_bili_cookies(cookies: dict[str, str]) -> dict[str, str]:
+        """容错规范化 B 站核心 Cookie 键名大小写（如 ``sessdata`` → ``SESSDATA``）。"""
+        canonical = {
+            "sessdata": "SESSDATA",
+            "bili_jct": "bili_jct",
+            "buvid3": "buvid3",
+            "buvid4": "buvid4",
+            "dedeuserid": "DedeUserID",
+            "ac_time_value": "ac_time_value",
+        }
+        normalized: dict[str, str] = {}
+        for key, value in cookies.items():
+            clean_key = canonical.get(str(key).strip().lower(), str(key).strip())
+            if clean_key:
+                normalized[clean_key] = value
+        return normalized
+
     def _save_credential(self):
         if self._credential is None or self._cookies_file is None:
             return
@@ -1017,7 +1046,9 @@ class BilibiliParser(BaseParser):
         if self._cookies_file is None or not self._cookies_file.exists():
             return
         try:
-            self._credential = Credential.from_cookies(json.loads(self._cookies_file.read_text()))
+            raw = json.loads(self._cookies_file.read_text())
+            if isinstance(raw, dict):
+                self._credential = Credential.from_cookies(self._normalize_bili_cookies(raw))
         except Exception as e:
             logger.error(f"加载已保存的凭证失败: {e}")
 
@@ -1026,7 +1057,7 @@ class BilibiliParser(BaseParser):
         if self._cookies_file is None:
             return
         try:
-            ck_dict = ck2dict(cookie_str)
+            ck_dict = self._normalize_bili_cookies(ck2dict(cookie_str))
             self._cookies_file.parent.mkdir(parents=True, exist_ok=True)
             self._cookies_file.write_text(json.dumps(ck_dict))
             logger.info("B站 Cookie 已持久化保存")
@@ -1038,11 +1069,20 @@ class BilibiliParser(BaseParser):
         # BILI_CK 是用户显式填的，持久化文件只是扫码登录的暂存。
         # 反过来的话，网页上改了 BILI_CK 会被旧登录态压住 —— 接口报成功、实际不生效。
         if self._bili_ck:
-            credential = Credential.from_cookies(ck2dict(self._bili_ck))
-            if await credential.check_valid():
-                logger.info(f"B站配置中的 Cookie 有效, 已持久化保存")
+            credential = Credential.from_cookies(self._normalize_bili_cookies(ck2dict(self._bili_ck)))
+            try:
+                valid = await credential.check_valid()
+            except Exception as exc:
+                logger.warning(f"校验配置中的 B站 Cookie 异常，暂按可用降级继续: {exc}")
                 self._credential = credential
-                self._save_credential()
+                return
+            if valid:
+                logger.info("B站配置中的 Cookie 有效, 已持久化保存")
+                self._credential = credential
+                try:
+                    self._save_credential()
+                except Exception as exc:
+                    logger.warning(f"持久化 B站凭证失败: {exc}")
                 self._save_cookie_str(self._bili_ck)
                 return
             logger.info("B站配置中的 Cookie 已过期")
@@ -1050,7 +1090,12 @@ class BilibiliParser(BaseParser):
         # 其次才是扫码登录持久化下来的文件
         self._load_credential()
         if self._credential is not None:
-            if await self._credential.check_valid():
+            try:
+                valid = await self._credential.check_valid()
+            except Exception as exc:
+                logger.warning(f"校验持久化 B站 Cookie 异常，暂按可用降级继续: {exc}")
+                return
+            if valid:
                 logger.info("从持久化文件加载的B站 Cookie 有效")
                 return
             logger.info("持久化文件中的 Cookie 已过期")
@@ -1090,19 +1135,34 @@ class BilibiliParser(BaseParser):
                 return None
             return self._credential
 
-        # 已过期时尝试重新初始化
-        if not await self._credential.check_valid():
+        # 已过期时尝试重新初始化；网络/接口异常时保留当前凭据降级解析
+        try:
+            valid = await self._credential.check_valid()
+        except Exception as exc:
+            logger.warning(f"哔哩哔哩凭证有效性检查异常，降级继续: {exc}")
+            return self._credential
+
+        if not valid:
             logger.warning("哔哩哔哩凭证已过期, 尝试重新初始化")
             self._credential = None
             await self._init_credential()
             if self._credential is None:
                 return None
 
-        # 尝试刷新
-        if self._credential and await self._credential.check_refresh():
-            logger.info("哔哩哔哩凭证需要刷新")
-            if self._credential.has_ac_time_value() and self._credential.has_bili_jct():
-                await self._credential.refresh()
-                self._save_credential()
+        # 尝试刷新（刷新抖动时打警告并降级继续，避免中断动态/视频/专栏解析）
+        if self._credential:
+            try:
+                need_refresh = await self._credential.check_refresh()
+            except Exception as exc:
+                logger.warning(f"哔哩哔哩凭证刷新检查异常，降级继续: {exc}")
+                return self._credential
+            if need_refresh:
+                logger.info("哔哩哔哩凭证需要刷新")
+                if self._credential.has_ac_time_value() and self._credential.has_bili_jct():
+                    try:
+                        await self._credential.refresh()
+                        self._save_credential()
+                    except Exception as exc:
+                        logger.warning(f"哔哩哔哩凭证刷新失败，沿用现有凭证降级继续: {exc}")
 
         return self._credential

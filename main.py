@@ -26,7 +26,7 @@ import qrcode
 from astrbot.api import logger, AstrBotConfig
 from astrbot.api.event import filter, AstrMessageEvent, MessageEventResult, MessageChain
 import astrbot.api.message_components as Comp
-from astrbot.api.star import Context, Star, register, StarTools
+from astrbot.api.star import Context, Star, StarTools
 
 from .core.music.share_card import decode_card, is_card_component, music_card_links, text_card_payloads
 from .core.budget import share_download_budget
@@ -81,9 +81,19 @@ from .core.custom_parsers import (
 PLUGIN_NAME = "astrbot_plugin_denia_share"
 
 def _get_plugin_data_dir() -> Path:
-    from astrbot.core.utils.astrbot_path import get_astrbot_data_path
+    try:
+        from astrbot.api.util import get_astrbot_plugin_data_path
 
-    return Path(get_astrbot_data_path()) / "plugin_data" / PLUGIN_NAME
+        return Path(get_astrbot_plugin_data_path()) / PLUGIN_NAME
+    except ImportError:
+        try:
+            from astrbot.core.utils.astrbot_path import get_astrbot_plugin_data_path
+
+            return Path(get_astrbot_plugin_data_path()) / PLUGIN_NAME
+        except ImportError:
+            from astrbot.core.utils.astrbot_path import get_astrbot_data_path
+
+            return Path(get_astrbot_data_path()) / "plugin_data" / PLUGIN_NAME
 
 
 # ========== URL 匹配模式 ==========
@@ -91,7 +101,7 @@ BILIBILI_PATTERN = re.compile(r"(bilibili\.com|b23\.tv|bili2233\.cn|BV[1-9a-zA-Z
 DOUYIN_PATTERN = re.compile(r"(v\.douyin\.com|douyin\.com|iesdouyin\.com|m\.douyin\.com|jx\.douyin\.com|jingxuan\.douyin\.com)")
 KUAISHOU_PATTERN = re.compile(r"(v\.kuaishou\.com|kuaishou\.com|chenzhongtech\.com)")
 WEIBO_PATTERN = re.compile(r"(weibo\.com|weibo\.cn|m\.weibo\.cn|video\.weibo\.com|mapp\.api\.weibo\.cn)")
-XHS_PATTERN = re.compile(r"(xhslink\.com|xhslink\.cn|xiaohongshu\.com)")
+XHS_PATTERN = re.compile(r"(xhslink\.com|xhslink\.cn|xiaohongshu\.com|rednote\.com)")
 TWITTER_PATTERN = re.compile(STATUS_PATTERN)
 NGA_PATTERN = re.compile(r"(nga\.178\.com|ngabbs\.com|bbs\.nga\.cn)")
 ACFUN_PATTERN = re.compile(r"acfun\.cn")
@@ -117,14 +127,6 @@ class _EventUrlWrapper:
         return getattr(self._event, name)
 
 
-@register(
-    "希望解析器",
-    "xiaoxi2760",
-    # 平台列表也从 PLATFORMS 派生：这是第 5 处会写出平台名的地方，
-    # 手写一份就等于又埋一个「改了这里忘了那里」
-    "链接分享自动解析，支持 " + "|".join(PLATFORM_DISPLAY_NAMES.values()),
-    __version__,
-)
 class DeniaSharePlugin(Star):
 
     # ==================== 组合服务（懒加载） ====================
@@ -2195,7 +2197,7 @@ class DeniaSharePlugin(Star):
             valid_path = re.fullmatch(r"/[0-9A-Za-z]+/?", url.path)
         elif host in {"bilibili.com", "www.bilibili.com", "m.bilibili.com"}:
             valid_path = re.fullmatch(
-                r"/(?:(?:video/)?(?:BV[0-9A-Za-z]{10}|av\d{6,})|(?:dynamic|opus)/\d+|read/cv\d+)/?",
+                r"/(?:(?:zh-Hans/)?(?:video/)?(?:BV[0-9A-Za-z]{10}|av\d{6,})|(?:dynamic|opus)/\d+|read/cv\d+)/?",
                 url.path,
             )
         elif host in {"t.bilibili.com", "live.bilibili.com"}:

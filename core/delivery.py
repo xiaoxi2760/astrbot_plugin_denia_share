@@ -80,12 +80,31 @@ else:
 #: **所有路径必须共用这一个对象** —— main 也从本模块导入它。
 _DELIVERY_UNCERTAIN = ContextVar("denia_delivery_uncertain", default=False)
 
-#: 音频文件名里需要剔除的字符（路径分隔符 + 各家文件系统的保留字符）。
-#: Windows 那几个（<>:"/\|?*）在聊天软件里同样不该出现 —— 收件人一存盘就报错。
-_UNSAFE_FILENAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+#: 音频文件名里需要剔除的字符（路径分隔符、保留字符、四字节 emoji 与常见零宽/变体控制符）。
+#: Windows 保留字符（<>:"/\|?*）与 emoji 会导致部分协议端上传拒收或存盘报错。
+_UNSAFE_FILENAME_CHARS = re.compile(
+    r'[<>:"/\\|?*\x00-\x1f\U00010000-\U0010ffff\u200b-\u200f\u202a-\u202e\ufe0e\ufe0f]'
+)
+_MULTI_UNDERSCORE = re.compile(r"_+")
 
 #: 兜底文件名：标题被清洗成空串（全是表情、全是标点）时用它。
 _FALLBACK_AUDIO_NAME = "音频"
+_MAX_AUDIO_NAME_BYTES = 180
+
+
+def _truncate_utf8_bytes(text: str, max_bytes: int) -> str:
+    """按 UTF-8 字节预算安全截断字符串，绝不拆断多字节字符。"""
+    if max_bytes <= 0 or not text:
+        return ""
+    total = 0
+    end = 0
+    for idx, ch in enumerate(text):
+        size = len(ch.encode("utf-8"))
+        if total + size > max_bytes:
+            break
+        total += size
+        end = idx + 1
+    return text[:end]
 
 
 def audio_display_name(result: ParseResult, path: Path) -> str:
@@ -97,12 +116,15 @@ def audio_display_name(result: ParseResult, path: Path) -> str:
     """
     suffix = path.suffix  # 含点；认不出就是空串，那就不加后缀，绝不瞎补 .mp3
     title = (getattr(result, "title", "") or "").strip()
-    cleaned = _UNSAFE_FILENAME_CHARS.sub("_", title).strip(" .")
+    cleaned = _UNSAFE_FILENAME_CHARS.sub("_", title)
+    cleaned = _MULTI_UNDERSCORE.sub("_", cleaned).strip(" ._")
     if not cleaned:
         cleaned = _FALLBACK_AUDIO_NAME
-    # 留出后缀的位置，避免标题太长时把扩展名挤掉。
-    max_stem = max(1, 120 - len(suffix))
-    return f"{cleaned[:max_stem]}{suffix}"
+    # 按 UTF-8 字节数留出后缀空间，避免中文过长超出协议端/文件系统 255 字节限制。
+    suffix_bytes = len(suffix.encode("utf-8"))
+    max_stem_bytes = max(1, _MAX_AUDIO_NAME_BYTES - suffix_bytes)
+    stem = _truncate_utf8_bytes(cleaned, max_stem_bytes).rstrip(" ._") or _FALLBACK_AUDIO_NAME
+    return f"{stem}{suffix}"
 
 
 _FORWARD_BATCH_NODES = 20

@@ -10,6 +10,12 @@
       "description": "Overview, manual link parsing, parse-cache management, UI and card appearance customization, and full configuration."
     }
   },
+  "views": {
+    "denia": {
+      "title": "Hope Parser",
+      "description": "Overview, manual link parsing, parse-cache management, UI and card appearance customization, and full configuration."
+    }
+  },
   "config": {
     "界面设置": {
       "title": "Interface",

@@ -227,6 +227,107 @@ def ffmpeg_available() -> bool:
     return shutil.which("ffmpeg") is not None
 
 
+def ffprobe_available() -> bool:
+    """本机是否可用 ffprobe（不做缓存，语义与 :func:`ffmpeg_available` 一致）。"""
+    return shutil.which("ffprobe") is not None
+
+
+async def probe_audio_stream(video_path: Path) -> tuple[str, str] | None:
+    """使用 ffprobe 探测首条音频流 ``(codec_name, profile)``；不可用或无音轨返回 None。"""
+    if not ffprobe_available():
+        return None
+    cmd = [
+        "ffprobe",
+        "-v", "error",
+        "-select_streams", "a:0",
+        "-show_entries", "stream=codec_name,profile",
+        "-of", "default=noprint_wrappers=1:nokey=1",
+        str(video_path),
+    ]
+    try:
+        process = await asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+        )
+    except OSError:
+        return None
+    try:
+        stdout, _ = await process.communicate()
+    except BaseException:
+        await _terminate_process(process)
+        raise
+    if process.returncode != 0:
+        return None
+    lines = [line.strip().lower() for line in stdout.decode(errors="replace").splitlines() if line.strip()]
+    if not lines:
+        return None
+    codec = lines[0]
+    profile = lines[1] if len(lines) > 1 else ""
+    return codec, profile
+
+
+async def ensure_aac_lc_audio(video_path: Path) -> Path:
+    """将非 AAC-LC 音轨（如抖音 HE-AACv2）就地无损视频流重编码为 AAC-LC。
+
+    QQ 客户端对 HE-AAC / HE-AACv2 等扩展档位常出现有画无声；仅重编码音轨
+    （``-c:v copy``）且保留原文件路径。任何探测/转码环境缺失或失败均原样返回。
+    """
+    if not (ffmpeg_available() and ffprobe_available()):
+        return video_path
+    probed = await probe_audio_stream(video_path)
+    if probed is None:
+        return video_path
+    codec, profile = probed
+    if codec == "aac" and profile in ("", "lc", "aac_low", "unknown", "n/a"):
+        return video_path
+
+    tmp_path = video_path.with_name(f"{video_path.stem}.{uuid4().hex[:8]}.aaclc{video_path.suffix}")
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-i", str(video_path),
+        "-map", "0:v:0",
+        "-map", "0:a:0",
+        "-c:v", "copy",
+        "-c:a", "aac",
+        "-profile:a", "aac_low",
+        "-b:a", "128k",
+        "-movflags", "+faststart",
+        str(tmp_path),
+    ]
+    try:
+        await exec_ffmpeg_cmd(cmd)
+        check_download_deadline()
+        os.replace(tmp_path, video_path)
+        logger.info(f"已将音轨 ({codec}/{profile or 'default'}) 转换为 AAC-LC: {video_path.name}")
+        return video_path
+    except (RuntimeError, MediaProcessException, OSError) as exc:
+        logger.warning(f"AAC-LC 音轨兼容处理失败，沿用原文件: {video_path.name} ({exc})")
+        await safe_unlink(tmp_path)
+        return video_path
+    except BaseException:
+        await safe_unlink(tmp_path)
+        raise
+
+
+async def transcode_audio_for_voice(src: Path, dst: Path, *, bitrate_k: int = 96) -> Path:
+    """将音频压缩转码为语音可用格式，显式剥离无损容器中的内嵌封面轨。"""
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-i", str(src),
+        "-vn",
+        "-map", "a:0",
+        "-b:a", f"{max(16, int(bitrate_k))}k",
+        str(dst),
+    ]
+    try:
+        await exec_ffmpeg_cmd(cmd)
+        return dst
+    except BaseException:
+        await safe_unlink(dst)
+        raise
+
+
 async def exec_ffmpeg_cmd(cmd: list[str]) -> None:
     """执行 ffmpeg 命令。
 

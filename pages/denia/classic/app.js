@@ -14,7 +14,7 @@ import { createConfigView } from "./views/config.js";
 import { createAppearanceView } from "./views/appearance.js";
 import { loadSharedResources, applySharedResources } from "../shared-resources.js";
 
-const bridge = window.AstrBotPluginPage;
+const bridge = window.AstrBotPluginPage || window.AstrBotPluginView;
 const hasBridge = Boolean(bridge && typeof bridge.apiGet === "function");
 
 /* 开发态直连后端：bridge 不存在时（本地用静态服务器打开 index.html）改走 fetch。

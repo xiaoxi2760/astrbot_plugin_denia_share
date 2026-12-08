@@ -5,23 +5,44 @@
 from msgspec import Struct, field
 from msgspec.json import Decoder
 from .common import Video
+from .discovery import ImageInfo, ORIGINAL_IMAGE_URL
 from ....exception import ParseException
 
 
 class Image(Struct):
-    urlDefault: str
+    fileId: str = ""
+    url: str = ""
+    urlDefault: str = ""
+    urlSizeLarge: str | None = None
+    infoList: list[ImageInfo] = field(default_factory=list)
+
+    @property
+    def candidate_urls(self) -> list[str]:
+        urls: list[str] = []
+        for candidate in (self.urlDefault, self.urlSizeLarge, self.url):
+            if candidate:
+                urls.append(candidate)
+        if self.fileId:
+            urls.append(ORIGINAL_IMAGE_URL.format(file_id=self.fileId))
+        urls.extend(item.url for item in self.infoList if item.url)
+        return list(dict.fromkeys(urls))
+
+    @property
+    def best_url(self) -> str | None:
+        urls = self.candidate_urls
+        return urls[0] if urls else None
 
 
 class User(Struct):
-    nickname: str
-    avatar: str
+    nickname: str = ""
+    avatar: str = ""
 
 
 class NoteDetail(Struct):
-    type: str
-    title: str
-    desc: str
-    user: User
+    type: str = "normal"
+    title: str = ""
+    desc: str = ""
+    user: User = field(default_factory=User)
     imageList: list[Image] = field(default_factory=list)
     video: Video | None = None
 
@@ -35,7 +56,11 @@ class NoteDetail(Struct):
 
     @property
     def image_urls(self) -> list[str]:
-        return [item.urlDefault for item in self.imageList]
+        return [url for item in self.imageList if (url := item.best_url)]
+
+    @property
+    def is_video_type(self) -> bool:
+        return self.type == "video"
 
     @property
     def is_video(self) -> bool:
@@ -56,7 +81,8 @@ class NoteDetail(Struct):
         video_url, duration = self.video.url_and_duration
         if video_url is None:
             raise ParseException("图文详情的 video 段没有可用地址")
-        return video_url, self.imageList[0].urlDefault if self.imageList else None, duration
+        cover = self.imageList[0].best_url if self.imageList else None
+        return video_url, cover, duration
 
 
 class NoteDetailWrapper(Struct):

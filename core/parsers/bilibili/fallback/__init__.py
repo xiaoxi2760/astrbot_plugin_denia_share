@@ -13,6 +13,7 @@
 本包由项目作者维护，沿用 Apache-2.0 许可，网络请求使用 httpx。
 """
 
+from .buvid import BUVID_TTL, SPI_API, BuvidProvider, merge_cookie_header
 from .fetch import build_playurl_params, fetch_streams
 from .streams import CODEC_ORDER, PLAYURL_API, StreamPair, codec_rank, pick_streams
 from .wbi import (
@@ -27,6 +28,10 @@ from .wbi import (
 )
 
 __all__ = [
+    "BUVID_TTL",
+    "BuvidProvider",
+    "SPI_API",
+    "merge_cookie_header",
     "build_playurl_params",
     "fetch_streams",
     "CODEC_ORDER",

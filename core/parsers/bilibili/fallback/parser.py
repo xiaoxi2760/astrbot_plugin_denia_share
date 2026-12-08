@@ -46,6 +46,7 @@ from ....exception import DownloadTotalTimeout, MediaProcessException
 from ....download import validate_cached_media
 from ....media_utils import ffmpeg_available
 from ....task import PathTask
+from .buvid import BuvidProvider, merge_cookie_header
 from .fetch import fetch_single_file, fetch_streams
 from .streams import quality_label, stream_meta
 from .video import ResolvedPage, VideoInfo, fetch_video_info
@@ -109,6 +110,7 @@ class FallbackBilibiliParser(BaseParser):
         self._bili_ck = str(bili_ck or "")
         self._config_dir = config_dir
         self._key_provider = WbiKeyProvider(lambda: self.new_client())
+        self._buvid_provider = BuvidProvider(lambda: self.new_client())
 
     # ---- 登录态 ----
     #
@@ -134,10 +136,28 @@ class FallbackBilibiliParser(BaseParser):
         return bool(self._bili_ck)
 
     def _headers_with_cookie(self) -> Dict[str, str]:
-        """带 Cookie 的请求头。``view`` / ``nav`` / ``playurl`` 三处共用。"""
+        """带用户 Cookie 的请求头。``view`` / ``nav`` / ``playurl`` 三处共用。"""
         headers = dict(self.headers)
         if self._bili_ck:
             headers["Cookie"] = self._bili_ck
+        return headers
+
+    async def _effective_cookie(self) -> str:
+        """用户已配置 Cookie 时原样返回；匿名时补充访客 ``buvid3`` / ``buvid4``。"""
+        if self._bili_ck:
+            return self._bili_ck
+        provider = getattr(self, "_buvid_provider", None)
+        if provider is None:
+            provider = BuvidProvider(lambda: self.new_client())
+            self._buvid_provider = provider
+        visitor_cookie = await provider.get(headers=self.headers)
+        return merge_cookie_header(self._bili_ck, visitor_cookie)
+
+    async def _effective_headers(self) -> Dict[str, str]:
+        headers = dict(self.headers)
+        cookie = await self._effective_cookie()
+        if cookie:
+            headers["Cookie"] = cookie
         return headers
 
     # ---- 与主力一致的 @handle pattern ----
@@ -148,7 +168,7 @@ class FallbackBilibiliParser(BaseParser):
         return await self.parse_with_redirect(f"https://{searched.group(0)}")
 
     @handle("BV", r"^(?P<bvid>BV[0-9a-zA-Z]{10})(?:\s)?(?P<page_num>\d{1,3})?$")
-    @handle("/BV", r"bilibili\.com(?:/video)?/(?P<bvid>BV[0-9A-Za-z]{10})(?:.*?[?&]p=(?P<page_num>\d{1,3}))?")
+    @handle("/BV", r"bilibili\.com(?:/zh-Hans)?(?:/video)?/(?P<bvid>BV[0-9A-Za-z]{10})(?:.*?(?:[?&]|&amp;)p=(?P<page_num>\d{1,3}))?")
     async def _parse_bv(self, searched: re.Match[str]):
         return await self.parse_video(
             bvid=str(searched.group("bvid")),
@@ -156,7 +176,7 @@ class FallbackBilibiliParser(BaseParser):
         )
 
     @handle("av", r"^av(?P<avid>\d{6,})(?:\s)?(?P<page_num>\d{1,3})?$")
-    @handle("/av", r"bilibili\.com(?:/video)?/av(?P<avid>\d{6,})(?:.*?[?&]p=(?P<page_num>\d{1,3}))?")
+    @handle("/av", r"bilibili\.com(?:/zh-Hans)?(?:/video)?/av(?P<avid>\d{6,})(?:.*?(?:[?&]|&amp;)p=(?P<page_num>\d{1,3}))?")
     async def _parse_av(self, searched: re.Match[str]):
         return await self.parse_video(
             avid=int(searched.group("avid")),
@@ -197,10 +217,10 @@ class FallbackBilibiliParser(BaseParser):
             lambda: self.new_client(),
             bvid=bvid,
             avid=avid,
-            # view 也要带 cookie：登录态下它决定标题/统计/分P 这些元数据的
+            # view 也要带 cookie（匿名时补充访客 buvid）：登录态下它决定标题/统计/分P 这些元数据的
             # 完整度。只在 playurl 上带、这里不带，等于「用户扫码登录了但看到的
             # 还是匿名视角的内容」。
-            headers=self._headers_with_cookie(),
+            headers=await self._effective_headers(),
         )
         if not info.bvid:
             raise ParseException("无法从接口响应中取得 BV 号")
@@ -289,13 +309,14 @@ class FallbackBilibiliParser(BaseParser):
             str(get_config().BILI_QUALITY).strip().upper().replace("＋", "+"),
             _DEFAULT_QN,
         )
+        cookie_header = await self._effective_cookie()
         try:
             video, audio, raw = await fetch_streams(
                 lambda: self.new_client(),
                 info.bvid,
                 page.cid,
                 headers=self.headers,
-                cookie_header=self._bili_ck,
+                cookie_header=cookie_header,
                 codec_preference=get_config().BILI_CODEC,
                 max_qn=target_qn,
                 key_provider=self._key_provider,
@@ -321,7 +342,7 @@ class FallbackBilibiliParser(BaseParser):
                     info.bvid,
                     page.cid,
                     headers=self.headers,
-                    cookie_header=self._bili_ck,
+                    cookie_header=cookie_header,
                     key_provider=self._key_provider,
                 )
             except Exception:
@@ -390,13 +411,14 @@ class FallbackBilibiliParser(BaseParser):
             str(pconfig.BILI_QUALITY).strip().upper().replace("＋", "+"),
             _DEFAULT_QN,
         )
+        cookie_header = await self._effective_cookie()
         try:
             video, audio, _raw = await fetch_streams(
                 lambda: self.new_client(),
                 info.bvid,
                 page.cid,
                 headers=self.headers,
-                cookie_header=self._bili_ck,
+                cookie_header=cookie_header,
                 codec_preference=pconfig.BILI_CODEC,
                 max_qn=target_qn,
                 key_provider=self._key_provider,
@@ -478,13 +500,14 @@ class FallbackBilibiliParser(BaseParser):
 
         from ....base_parser import IgnoreException
 
+        cookie_header = await self._effective_cookie()
         try:
             pair, raw = await fetch_single_file(
                 lambda: self.new_client(),
                 info.bvid,
                 page.cid,
                 headers=self.headers,
-                cookie_header=self._bili_ck,
+                cookie_header=cookie_header,
                 key_provider=self._key_provider,
             )
         except Exception as error:

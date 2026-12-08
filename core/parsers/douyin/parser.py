@@ -24,7 +24,8 @@ from astrbot.api import logger
 from ...base_parser import BaseParser, PlatformEnum, ParseException, handle
 from ...data import Platform, platform_of
 from .models.video import unwrap_audio_url
-from ...media_utils import fmt_duration
+from ...media_utils import ensure_aac_lc_audio, fmt_duration
+from ...task import PathTask
 
 
 class DouyinParser(BaseParser):
@@ -222,7 +223,7 @@ class DouyinParser(BaseParser):
             self._attach_audio(result, audio, has_images=True)
         elif video_url := video_data.video_url:
             self._add_limit_warning(result, video_data.duration)
-            result.video = self.create_video(video_url, video_data.cover_url, video_data.duration)
+            result.video = self._create_compatible_video(video_url, video_data.cover_url, video_data.duration)
         elif audio is not None:
             # 无图无视频但有真实音频：作品本身就是一段音乐，不受配乐开关限制。
             self._attach_audio(result, audio, has_images=False)
@@ -272,7 +273,7 @@ class DouyinParser(BaseParser):
             self._attach_audio(result, audio, has_images=True)
         elif dynamic_urls := slides_data.dynamic_urls:
             for dynamic_url in dynamic_urls:
-                result.contents.append(self.create_video(dynamic_url))
+                result.contents.append(self._create_compatible_video(dynamic_url))
         elif audio is not None:
             self._attach_audio(result, audio, has_images=False)
         else:
@@ -426,6 +427,24 @@ class DouyinParser(BaseParser):
                 return value / 1000 if value > 1000 else value
         return 0.0
 
+    async def _download_video_compat(self, url: str):
+        path = await self.downloader.download_video(url, ext_headers=self.headers)
+        return await ensure_aac_lc_audio(path)
+
+    def _create_compatible_video(
+        self,
+        url: str,
+        cover_url: str | None = None,
+        duration: float | None = None,
+    ):
+        """惰性下载抖音视频并在必要时将 HE-AACv2 等非 AAC-LC 音轨转为 AAC-LC。"""
+        return self.create_video(
+            PathTask.lazy(lambda target=url: self._download_video_compat(target)),
+            cover_url,
+            duration,
+            info_loader=self._probe_loader(url, ""),
+        )
+
     def _build_result_from_item(self, item: dict, canonical_url: str | None = None):
         author_info = item.get("author") or {}
         avatar = self._first_url(author_info.get("avatar_larger") or author_info.get("avatar_thumb"))
@@ -459,11 +478,11 @@ class DouyinParser(BaseParser):
         elif video_urls:
             duration = self._duration(item)
             self._add_limit_warning(result, duration)
-            result.video = self.create_video(video_urls[0], self._cover_url(item), duration)
+            result.video = self._create_compatible_video(video_urls[0], self._cover_url(item), duration)
         elif slide_videos := self._slide_video_urls(item):
             # 没有任何静态图、只有内嵌视频段：这种作品本质就是视频
             for slide_url in slide_videos:
-                result.contents.append(self.create_video(slide_url))
+                result.contents.append(self._create_compatible_video(slide_url))
         elif audio is not None:
             # 原生纯音频：不依赖配乐开关。
             self._attach_audio(result, audio, has_images=False)

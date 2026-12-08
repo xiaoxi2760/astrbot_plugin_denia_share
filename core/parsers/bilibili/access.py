@@ -310,8 +310,8 @@ def analyze_play_access(
 _BV_RE = re.compile(r"BV[0-9A-Za-z]{10}")
 #: av 号：6 位以上数字；转 int 以吃掉前导零（``av170001`` 与 ``av0170001`` 同一条）。
 _AV_RE = re.compile(r"av(\d{6,})", re.IGNORECASE)
-#: 分 P：``?p=2`` / ``&p=2``。只读不改写，值原样交给 ``int``。
-_PAGE_QUERY_RE = re.compile(r"[?&]p=(\d{1,3})")
+#: 分 P：``?p=2`` / ``&p=2`` / HTML 转义后的 ``&amp;p=2``。只读不改写，值原样交给 ``int``。
+_PAGE_QUERY_RE = re.compile(r"(?:[?&]|&amp;)p=(\d{1,3})")
 #: 裸号后的分P：``BV1xx411c7mD 2`` / ``av170001 2``（解析器的 ``page_num`` 组）。
 _BARE_PAGE_RE = re.compile(r"(?:BV[0-9A-Za-z]{10}|av\d{6,})\s+(\d{1,3})\s*$", re.IGNORECASE)
 
