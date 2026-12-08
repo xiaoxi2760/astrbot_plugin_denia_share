@@ -50,6 +50,7 @@
           "Pixiv",
           "Steam",
           "Heybox",
+          "CoolAPK",
           "NetEase Cloud Music",
           "QQ Music"
         ]
@@ -72,6 +73,26 @@
         "description": "Maximum images per parse",
         "hint": "Maximum gallery images processed per result, excluding avatars and card covers; the platform's own limit still applies.",
         "unit": "images"
+      },
+      "REPLY_PARSE_ENABLED": {
+        "description": "Parse quoted messages on reply",
+        "hint": "When on, replying to a message containing a link or share card with @bot or “解析” triggers parsing; pairs well with “Only @ triggers parsing in groups”."
+      },
+      "REPLY_CARD_ACTIONS_ENABLED": {
+        "description": "Fetch original images or links from card replies",
+        "hint": "When on, replying “原图” or “链接” to a plugin share card sends the original images or original links from that parse result."
+      },
+      "REACTION_ENABLED": {
+        "description": "Emoji reaction status feedback",
+        "hint": "When on, adds a processing reaction to the source message when parsing starts and updates it on completion or failure (native reaction on OneBot, Telegram, Discord and Lark; silently skipped where unsupported)."
+      },
+      "REQUIRE_AT_IN_GROUP": {
+        "description": "Require @ mention in groups",
+        "hint": "When on, links and share cards in groups are auto-parsed only when mentioning the bot (or using a wake prefix); private chats and explicit commands are unaffected."
+      },
+      "LLM_CONTEXT_INJECT_ENABLED": {
+        "description": "Write parse summary into AI conversation context",
+        "hint": "When on, a concise summary of each successful parse (platform, title, author, text and URL) is appended to the current AstrBot conversation history so members can ask the AI about it."
       }
     },
     "权限控制": {
@@ -190,6 +211,10 @@
       "MUSIC_PLAY_COMMANDS": {
         "description": "Play and select command",
         "hint": "“听1” or “听 1” sends the audio for the first item in the list without a parse card. Add other selection aliases separated by commas."
+      },
+      "LLM_MUSIC_SEARCH_TOOL_ENABLED": {
+        "description": "Enable AI music search tool (search_music)",
+        "hint": "When on, allows AstrBot's LLM to call search_music and return a numbered list without auto-playing (users can follow up with “听1”, with a 5-second cooldown)."
       },
       "NETEASE_CK": {
         "description": "NetEase Cloud Music Cookie",
@@ -598,6 +623,10 @@
         "description": "Heybox",
         "hint": "When on, API requests and media downloads for “Heybox” use the proxy URL above; when off, no plugin proxy is used, though environment-variable proxies may still apply. This switch has no effect when the proxy URL is empty."
       },
+      "PROXY_COOLAPK": {
+        "description": "CoolAPK",
+        "hint": "When on, API requests and media downloads for “CoolAPK” use the proxy URL above; when off, no plugin proxy is used, though environment-variable proxies may still apply. This switch has no effect when the proxy URL is empty."
+      },
       "PROXY_NETEASE": {
         "description": "NetEase Cloud Music",
         "hint": "When on, API requests and media downloads for “NetEase Cloud Music” use the proxy URL above; when off, no plugin proxy is used, though environment-variable proxies may still apply. This switch has no effect when the proxy URL is empty."
@@ -767,6 +796,8 @@
     "缓存清理": "Cache cleanup",
     "日志": "Logs",
     "消息与历史": "Messages & history",
-    "内存缓存": "Memory cache"
+    "内存缓存": "Memory cache",
+    "交互体验": "Interactions",
+    "AI 与对话联动": "AI & Conversation"
   }
 }

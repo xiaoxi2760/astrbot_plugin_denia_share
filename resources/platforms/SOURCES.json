@@ -95,6 +95,12 @@
     "kind": "official website icon",
     "sha256": "627a86d49462f762a4650f2abd549778d256b1c19a70067060966a1b6ee4e60d"
   },
+  "coolapk": {
+    "file": "coolapk.png",
+    "source": "https://www.coolapk.com/favicon.ico",
+    "kind": "official website icon",
+    "sha256": "09591fd9e2191b5bba6a4e9bbed19d11e429850c2ad66d326417ee16a0fca8cd"
+  },
   "netease": {
     "file": "netease.png",
     "source": "https://s1.music.126.net/style/favicon.ico",

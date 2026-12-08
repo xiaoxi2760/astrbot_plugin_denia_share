@@ -1020,8 +1020,14 @@ class ConfirmController:
         preview_path = None
         if card_on:
             try:
-                with share_download_budget(get_config().SHARE_DOWNLOAD_MAXIMUM_MB):
-                    preview_path = await self._plugin._renderer.render(
+                pconfig = get_config()
+                renderer = (
+                    self._plugin._renderer_for_config(pconfig)
+                    if hasattr(self._plugin, "_renderer_for_config")
+                    else self._plugin._renderer
+                )
+                with share_download_budget(pconfig.SHARE_DOWNLOAD_MAXIMUM_MB):
+                    preview_path = await renderer.render(
                         preview, cache_key=f"confirm:{offer.id}:{cache_key}"
                     )
             except Exception:

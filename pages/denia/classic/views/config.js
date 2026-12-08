@@ -22,6 +22,7 @@ import {
 
 import { createCredentialsPanel } from "../credentials.js";
 import { createCookieCloudPanel } from "../cookiecloud.js";
+import { createGroupConfigPanel } from "../group-config.js";
 import { createWebUIThemesPanel } from "../webui-themes.js";
 import { STYLE_KEY, planStyleSwitch, applyStyleSwitch } from "../style-switch.js";
 
@@ -90,6 +91,9 @@ export function createConfigView(ctx, { showAccountPanels = true, collapsedByDef
     await credentials.load();
     syncSecretHints();
   });
+  const groupConfig = createGroupConfigPanel(ctx, {
+    getLanguage: () => (english ? "en" : ""),
+  });
   let activeSection = null;
   let collapsed = new Set();
   let initializedGroups = false;
@@ -143,6 +147,7 @@ export function createConfigView(ctx, { showAccountPanels = true, collapsedByDef
     // 凭据状态拿不到就走回退路径，绝不让配置页整体加载失败
     await credentials.load().catch(() => false);
     if (showAccountPanels) await cookiecloud.load();
+    await groupConfig.load().catch(() => false);
     await webuiThemes.load();
     const overview = await ctx.api.get("overview").catch(() => null);
     if (overview && overview.version) ctx.setVersion(`v${overview.version}`);
@@ -318,6 +323,9 @@ export function createConfigView(ctx, { showAccountPanels = true, collapsedByDef
       container.appendChild(credentials.node);
     }
     if (showAccountPanels && cookiecloud.supported) container.appendChild(cookiecloud.node);
+    if (showAccountPanels && groupConfig.supported && (activeSection === "basic" || activeSection === "all")) {
+      container.appendChild(groupConfig.node);
+    }
 
     container.appendChild(renderToolbar());
     if (webuiThemes.supported && visibleGroups().some((group) =>
@@ -1317,6 +1325,7 @@ export function createConfigView(ctx, { showAccountPanels = true, collapsedByDef
       // 换界面无需等待无关面板；普通保存仍更新账号与同步状态。
       if (credentials.supported) await Promise.resolve().then(() => credentials.load()).catch(() => false);
       if (cookiecloud.supported) await Promise.resolve().then(() => cookiecloud.load()).catch(() => false);
+      if (groupConfig.supported) await Promise.resolve().then(() => groupConfig.load()).catch(() => false);
       render();
     } catch (error) {
       toast(tr(`保存失败：${error.message}`, `Save failed · ${error.message}`), "err");
@@ -1378,6 +1387,7 @@ export function createConfigView(ctx, { showAccountPanels = true, collapsedByDef
       }
       if (credentials.supported) await Promise.resolve().then(() => credentials.load()).catch(() => false);
       if (cookiecloud.supported) await Promise.resolve().then(() => cookiecloud.load()).catch(() => false);
+      if (groupConfig.supported) await Promise.resolve().then(() => groupConfig.load()).catch(() => false);
       render();
     } catch (error) {
       toast(tr(`恢复失败：${error.message}`, `Reset failed · ${error.message}`), "err");

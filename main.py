@@ -36,7 +36,14 @@ from .core.media_utils import (
     ensure_cache_marker,
     is_docker_environment,
 )
-from .core.config import init_config, get_config, verify_schema_alignment
+from .core.config import (
+    config_scope_for_event,
+    get_config,
+    get_global_config,
+    init_config,
+    verify_schema_alignment,
+)
+from .core.group_config import GROUP_OVERRIDABLE_KEYS, is_group_overridable
 from .core.download import StreamDownloader
 from .core.link_dedup import HINT, PROCEED, SILENT, LinkDedup
 from .core.data import (
@@ -51,6 +58,21 @@ from .core.result_cache import ResultCache
 from .core.delivery import DeliveryService, _DELIVERY_UNCERTAIN
 from .core.confirm_download import ConfirmController
 from .core.bili_login import BiliLoginManager
+from .core.interactions import (
+    CardReplyStore,
+    ReactionSession,
+    _cfg_bool,
+    classify_card_action,
+    collect_result_images,
+    collect_result_links,
+    extract_quoted_candidates,
+    extract_reply_component,
+    extract_reply_user_text,
+    inject_parse_result_to_context,
+    is_reply_parse_trigger,
+    should_skip_for_group_at,
+    unwrap_event,
+)
 from .core.telegram import current_message_links as telegram_message_links
 # 版本号只认 __init__.py 那一处：register 装饰器直接读它，
 # 不用再在装饰器里手写一遍版本字符串（以前改版本要同时改三处，漏一处就版本不一致）
@@ -68,7 +90,7 @@ from .core.parsers import (
     NeteaseMusicParser, QQMusicParser,
     BilibiliParser, DouyinParser, KuaiShouParser, WeiBoParser,
     XiaoHongShuParser, TwitterParser, NGAParser, AcfunParser,
-    GitHubParser, PixivParser, SteamParser, XiaoheiheParser, YouTubeParser,
+    GitHubParser, PixivParser, SteamParser, XiaoheiheParser, CoolapkParser, YouTubeParser,
 )
 from .core.parsers.youtube import YOUTUBE_LINK
 from .core.parsers.twitter import STATUS_PATTERN
@@ -109,11 +131,20 @@ GITHUB_PATTERN = re.compile(r"github\.com/[\w.\-]+/[\w.\-]+")
 PIXIV_PATTERN = re.compile(r"pixiv\.net/(?:artworks|i/|member_illust)")
 STEAM_PATTERN = re.compile(r"store\.steampowered\.com")
 XIAOHEIHE_PATTERN = re.compile(r"https?://(?:(?:www|api)\.)?xiaoheihe\.cn/", re.I)
+COOLAPK_PATTERN = re.compile(r"(?:(?:www|m)\.)?coolapk\.com/(?:feed|picture)/\d+")
 
 URL_PATTERN = re.compile(r"https?://[^\s'\"<>]+")
 
 #: 确认下载：严格匹配「确认下载」或「确认下载 <短编号>」，不吞普通聊天。
 CONFIRM_DOWNLOAD_PATTERN = re.compile(r"^确认下载(?:\s+([0-9A-Za-z]{1,8}))?$")
+
+
+def _llm_tool_decorator(*args, **kwargs):
+    """兼容精简测试桩（测试版 _FilterStub 可能不提供 llm_tool 装饰器）。"""
+    decorator = getattr(filter, "llm_tool", None)
+    if callable(decorator):
+        return decorator(*args, **kwargs)
+    return lambda fn: fn
 
 
 class _EventUrlWrapper:
@@ -171,6 +202,14 @@ class DeniaSharePlugin(Star):
             controller = ConfirmController(self)
             self._confirm_controller = controller
         return controller
+
+    @property
+    def _interactions(self) -> CardReplyStore:
+        store = getattr(self, "_interaction_store", None)
+        if store is None:
+            store = CardReplyStore()
+            self._interaction_store = store
+        return store
 
     @staticmethod
     def _is_onebot(event: AstrMessageEvent) -> bool:
@@ -384,6 +423,8 @@ class DeniaSharePlugin(Star):
         # 确认下载状态机（模式为 auto 时完全不参与解析链路）。
         self._confirm_controller = ConfirmController(self)
         self._confirm.refresh_config()
+        # 最近已发送卡片的回复动作追踪器（仅在回复「原图 / 链接」时查找）。
+        self._interaction_store = CardReplyStore()
 
         self._check_schema_alignment()
         self._register_webui()
@@ -529,6 +570,8 @@ class DeniaSharePlugin(Star):
             self.parsers["xiaoheihe"] = XiaoheiheParser(
                 self._downloader_for("xiaoheihe"), cookie=pconfig.XIAOHEIHE_CK
             )
+        if "coolapk" not in disabled:
+            self.parsers["coolapk"] = CoolapkParser(self._downloader_for("coolapk"))
         if "qqmusic" not in disabled:
             self.parsers["qqmusic"] = QQMusicParser(self._downloader_for("qqmusic"))
         for key in ("netease", "qqmusic"):
@@ -628,6 +671,31 @@ class DeniaSharePlugin(Star):
             self._bili_apply_cookie_to_parser(self._bili_cookie)
         from .core.credentials.sync import service_for
         service_for(self).start()
+        await self._sync_llm_tools()
+
+    async def _sync_llm_tools(self) -> None:
+        """按配置动态启用/停用 AI 搜歌工具（兼容 AstrBot 4.25.3 与 4.30+）。"""
+        enabled = _cfg_bool("LLM_MUSIC_SEARCH_TOOL_ENABLED", False)
+        context = getattr(self, "context", None)
+        if context is None:
+            return
+        async_method = (
+            getattr(context, "activate_llm_tool_async", None)
+            if enabled
+            else getattr(context, "deactivate_llm_tool_async", None)
+        )
+        sync_method = (
+            getattr(context, "activate_llm_tool", None)
+            if enabled
+            else getattr(context, "deactivate_llm_tool", None)
+        )
+        try:
+            if callable(async_method):
+                await async_method("search_music")
+            elif callable(sync_method):
+                sync_method("search_music")
+        except Exception:
+            logger.debug("[denia_share] 同步 search_music 工具状态失败，已忽略", exc_info=True)
 
     # ==================== 平台处理器 ====================
 
@@ -664,11 +732,14 @@ class DeniaSharePlugin(Star):
     async def _dispatch(self, event: AstrMessageEvent, name: str):
         if self._has_json_component(event):
             return
-        parser = self.parsers.get(name)
-        if not parser:
-            return
-        async for r in self._process_url(event, parser):
-            yield r
+        with config_scope_for_event(event):
+            if self._is_platform_disabled_in_scope(name):
+                return
+            parser = self.parsers.get(name)
+            if not parser:
+                return
+            async for r in self._process_url(event, parser):
+                yield r
 
     # 内置平台的链接处理器。每条 handler 的 docstring 会**原样显示在插件详情页的
     # 「指令」列表里**（AstrBot 取 handler.__doc__ 作为描述），所以一句话说清解析什么。
@@ -750,6 +821,12 @@ class DeniaSharePlugin(Star):
         async for result in self._dispatch(event, "xiaoheihe"):
             yield result
 
+    @filter.regex(COOLAPK_PATTERN)
+    async def coolapk_handler(self, event: AstrMessageEvent, matched: re.Match | None = None):
+        """酷安动态与图集链接解析"""
+        async for r in self._dispatch(event, "coolapk"):
+            yield r
+
     @filter.regex(r"https?://(?:[A-Za-z0-9-]+\.)?(?:music\.163\.com|163cn\.tv)/")
     async def netease_handler(self, event: AstrMessageEvent, matched: re.Match | None = None):
         """网易云音乐单曲分享链接解析。"""
@@ -779,87 +856,97 @@ class DeniaSharePlugin(Star):
         """自定义解析器的聊天入口（通用 URL 匹配）"""
         if self._has_json_component(event):
             return
-        for link in dict.fromkeys(URL_PATTERN.findall(event.message_str or "")):
-            if self._match_builtin_parser(link) is not None:
-                continue
-            parser = self._match_custom_parser(link)
-            if parser is None:
-                continue
-            async for r in self._process_url(_EventUrlWrapper(event, link), parser):
-                yield r
-            return
+        with config_scope_for_event(event):
+            for link in dict.fromkeys(URL_PATTERN.findall(event.message_str or "")):
+                if self._match_builtin_parser(link) is not None:
+                    continue
+                parser = self._match_custom_parser(link)
+                if parser is None:
+                    continue
+                async for r in self._process_url(_EventUrlWrapper(event, link), parser):
+                    yield r
+                return
 
     # ==================== 网页截图 ====================
 
     @filter.command("shot")
     async def shot_command(self, event: AstrMessageEvent):
         """对链接截图 /shot <网址>"""
-        url = self._first_url(event)
-        if not url:
-            yield event.plain_result("用法: /shot <网址>")
-            return
-        async for r in self._do_screenshot(event, url):
-            yield r
+        with config_scope_for_event(event):
+            url = self._first_url(event)
+            if not url:
+                yield event.plain_result("用法: /shot <网址>")
+                return
+            async for r in self._do_screenshot(event, url):
+                yield r
 
     @filter.regex(URL_PATTERN)
     async def screenshot_fallback_handler(self, event: AstrMessageEvent, matched: re.Match | None = None):
         """无可解析平台时按需截图兜底（默认关闭）。"""
-        if not self._screenshot_fallback or self._has_json_component(event):
-            return
-        urls = list(dict.fromkeys(URL_PATTERN.findall(event.message_str or "")))
-        # 内置处理器匹配正文；自定义处理器逐条匹配 URL。必须给整条
-        # 消息里的解析让路，不依赖网络解析成功与否，也不影响手动 /shot。
-        if not urls or self._match_builtin_parser((event.message_str or "").strip()) is not None:
-            return
-        if any(self._match_parser(url) is not None for url in urls):
-            return
-        async for r in self._do_screenshot(event, urls[0]):
-            yield r
+        with config_scope_for_event(event):
+            if not self._screenshot_fallback_enabled() or self._has_json_component(event):
+                return
+            if should_skip_for_group_at(event):
+                return
+            urls = list(dict.fromkeys(URL_PATTERN.findall(event.message_str or "")))
+            # 内置处理器匹配正文；自定义处理器逐条匹配 URL。必须给整条
+            # 消息里的解析让路，不依赖网络解析成功与否，也不影响手动 /shot。
+            if not urls or self._match_builtin_parser((event.message_str or "").strip()) is not None:
+                return
+            if any(self._match_parser(url) is not None for url in urls):
+                return
+            async for r in self._do_screenshot(event, urls[0]):
+                yield r
 
     @filter.command("pixiv")
     async def pixiv_search_command(self, event: AstrMessageEvent):
         """Pixiv 关键词搜索 /pixiv <关键词>"""
-        if self._access_denied(event):
-            return
-        keyword = " ".join((event.message_str or "").split()[1:]).strip()
-        if not keyword:
-            yield event.plain_result("用法: /pixiv <关键词>\n结果强制过滤非全年龄内容")
-            return
+        with config_scope_for_event(event):
+            if self._access_denied(event):
+                return
+            keyword = " ".join((event.message_str or "").split()[1:]).strip()
+            if not keyword:
+                yield event.plain_result("用法: /pixiv <关键词>\n结果强制过滤非全年龄内容")
+                return
 
-        parser = self.parsers.get("pixiv")
-        if parser is None:
-            yield event.plain_result("Pixiv 平台已被禁用")
-            return
+            if self._is_platform_disabled_in_scope("pixiv"):
+                yield event.plain_result("Pixiv 平台在当前群聊中已被禁用")
+                return
+            parser = self.parsers.get("pixiv")
+            if parser is None:
+                yield event.plain_result("Pixiv 平台已被禁用")
+                return
 
-        # 三路全关：连搜索 API 都不该打，更不该占结果缓存 / 写历史。
-        # 位置在 parser.search 之前 —— 否则「什么都不发」却仍消耗一次联网请求。
-        if not get_config().any_output_enabled():
-            logger.info("[denia_share] 三路输出全关，跳过 Pixiv 搜索")
-            return
+            # 三路全关：连搜索 API 都不该打，更不该占结果缓存 / 写历史。
+            # 位置在 parser.search 之前 —— 否则「什么都不发」却仍消耗一次联网请求。
+            if not get_config().any_output_enabled():
+                logger.info("[denia_share] 三路输出全关，跳过 Pixiv 搜索")
+                return
 
-        try:
-            cache_key = f"pixiv:{keyword}"
-            result = self._get_cached_result(cache_key)
-            if result is None:
-                result = await parser.search(keyword)
-                self._remember_result(cache_key, result)
-            async for r in self._deliver(event, result, cache_key):
-                yield r
-            await self._record_history(
-                result, self._render_cache.get(cache_key), via="command"
-            )
-        except IgnoreException as e:
-            logger.warning(f"[denia_share] Pixiv 搜索被忽略: {e.message}")
-            yield event.plain_result(f"ℹ️ {e.message}")
-        except ParseException as e:
-            logger.warning(f"[denia_share] Pixiv 搜索失败: {e.message}")
-            yield event.plain_result(f"❌ 搜索失败: {e.message}")
-        except Exception as e:
-            logger.exception("Pixiv 搜索异常")
-            # 同样不回显异常原文，避免把 URL / 容器内路径带进群里
-            yield event.plain_result(
-                f"❌ 搜索出错（{type(e).__name__}），详情见 AstrBot 日志"
-            )
+            try:
+                cache_key = f"pixiv:{keyword}"
+                result = self._get_cached_result(cache_key)
+                if result is None:
+                    result = await parser.search(keyword)
+                    self._remember_result(cache_key, result)
+                async for r in self._deliver(event, result, cache_key):
+                    yield r
+                self._interactions.record(event, self, cache_key, result)
+                await self._record_history(
+                    result, self._render_cache.get(cache_key), via="command"
+                )
+            except IgnoreException as e:
+                logger.warning(f"[denia_share] Pixiv 搜索被忽略: {e.message}")
+                yield event.plain_result(f"ℹ️ {e.message}")
+            except ParseException as e:
+                logger.warning(f"[denia_share] Pixiv 搜索失败: {e.message}")
+                yield event.plain_result(f"❌ 搜索失败: {e.message}")
+            except Exception as e:
+                logger.exception("Pixiv 搜索异常")
+                # 同样不回显异常原文，避免把 URL / 容器内路径带进群里
+                yield event.plain_result(
+                    f"❌ 搜索出错（{type(e).__name__}），详情见 AstrBot 日志"
+                )
 
     # ==================== JSON 卡片（QQ 小程序分享） ====================
 
@@ -890,21 +977,170 @@ class DeniaSharePlugin(Star):
     @filter.regex(r"(?s)^.*$", priority=10)
     async def music_commands_handler(self, event: AstrMessageEvent, matched: re.Match | None = None):
         """点歌 歌名显示本插件搜歌卡片，听1 按编号发送音频。"""
-        from .core.music.controller import music_command
-        selected = music_command(event.message_str)
-        if selected is None or self._has_json_component(event):
-            return
-        if self._access_denied(event):
-            return
-        # 搜索卡片通过 context 主动投递，不会设置宿主的“已发送”标记。
-        # 命中后先认领事件，避免搜索/选歌继续落入 LLM 或其他命令入口。
-        event.stop_event()
-        try:
-            async for output in self._get_music_controller().handle(event, *selected):
-                yield output
-        finally:
-            # 兼容停止标记存放于 result 的宿主版本：yield 可能替换 result。
+        with config_scope_for_event(event):
+            from .core.music.controller import music_command
+            selected = music_command(event.message_str)
+            if selected is None or self._has_json_component(event):
+                return
+            if self._access_denied(event):
+                return
+            # 搜索卡片通过 context 主动投递，不会设置宿主的“已发送”标记。
+            # 命中后先认领事件，避免搜索/选歌继续落入 LLM 或其他命令入口。
             event.stop_event()
+            try:
+                async for output in self._get_music_controller().handle(event, *selected):
+                    yield output
+            finally:
+                # 兼容停止标记存放于 result 的宿主版本：yield 可能替换 result。
+                event.stop_event()
+
+    @_llm_tool_decorator(name="search_music")
+    async def llm_search_music(
+        self,
+        event: AstrMessageEvent,
+        query: str,
+        platform: str = "both",
+        limit: int = 5,
+    ) -> str:
+        """搜索音乐并返回带编号的候选歌曲列表（仅列出候选，不会自动播放或下载音频）。
+
+        Args:
+            query(string): 歌名或歌手关键词，1 到 100 字
+            platform(string): 搜索平台，可选 both、netease、qqmusic，默认 both
+            limit(number): 返回歌曲数量，1 到 10，默认 5
+        """
+        with config_scope_for_event(event):
+            if not _cfg_bool("LLM_MUSIC_SEARCH_TOOL_ENABLED", False):
+                return "AI 搜歌工具当前未在插件配置中开启。"
+            return await self._get_music_controller().search_for_llm(
+                event, query, platform=platform, limit=limit
+            )
+
+    # ==================== 引用交互增强入口 ====================
+
+    @filter.regex(r"(?s)^.*$", priority=9)
+    async def reply_interaction_handler(self, event: AstrMessageEvent, matched: re.Match | None = None):
+        """引用消息触发解析，以及回复分享卡片取原图/原链接。"""
+        with config_scope_for_event(event):
+            reply = extract_reply_component(event)
+            if reply is None:
+                return
+            if self._access_denied(event):
+                return
+            reply_text = extract_reply_user_text(event)
+
+            if _cfg_bool("REPLY_CARD_ACTIONS_ENABLED", True):
+                action = classify_card_action(reply_text)
+                if action is not None:
+                    record = self._interactions.find_for_reply(event, self, reply)
+                    if record is not None:
+                        event.stop_event()
+                        try:
+                            event.should_call_llm(False)
+                        except Exception:
+                            pass
+                        try:
+                            async for out in self._handle_card_reply_action(event, record, action):
+                                yield out
+                        finally:
+                            event.stop_event()
+                        return
+
+            if not _cfg_bool("REPLY_PARSE_ENABLED", True):
+                return
+            if self._has_json_component(event) or self._match_parser(event.message_str or "") is not None:
+                return
+            if not is_reply_parse_trigger(event, reply_text):
+                return
+
+            candidates = await extract_quoted_candidates(event, reply, self)
+            for cand in candidates:
+                name = self._match_builtin_parser(cand) or self._match_parser(cand)
+                if name is None:
+                    continue
+                event.stop_event()
+                try:
+                    event.should_call_llm(False)
+                except Exception:
+                    pass
+                try:
+                    async for r in self._process_url(
+                        _EventUrlWrapper(event, cand),
+                        self.parsers[name],
+                        allow_without_at=True,
+                        bypass_dedup=True,
+                    ):
+                        yield r
+                finally:
+                    event.stop_event()
+                return
+
+    async def _handle_card_reply_action(
+        self,
+        event: AstrMessageEvent,
+        record: Any,
+        action: str,
+    ) -> AsyncGenerator[MessageEventResult, None]:
+        result: ParseResult = record.result
+        if action == "links":
+            entries = collect_result_links(result)
+            if not entries:
+                yield event.plain_result("这条解析结果没有可提取的原链接")
+                return
+            lines: list[str] = []
+            if result.title:
+                lines.append(str(result.title).strip())
+            for label, link in entries:
+                lines.append(f"{label}：{link}")
+            yield event.plain_result("\n".join(lines))
+            return
+
+        images, covers = collect_result_images(result)
+        tasks = [img.path_task for img in images] if images else covers
+        if not tasks:
+            yield event.plain_result("这条解析结果没有可发送的原图")
+            return
+
+        try:
+            pconfig = get_config()
+            budget_mb = pconfig.SHARE_DOWNLOAD_MAXIMUM_MB
+            max_images = max(1, int(pconfig.IMAGE_COUNT_MAXIMUM))
+        except Exception:
+            pconfig = None
+            budget_mb = 0
+            max_images = 50
+
+        paths: list[Path] = []
+        seen_paths: set[str] = set()
+        with share_download_budget(budget_mb):
+            for task in tasks[:max_images]:
+                path = await task.safe_get()
+                if path is not None and path.exists():
+                    key = str(path)
+                    if key not in seen_paths:
+                        seen_paths.add(key)
+                        paths.append(path)
+
+        if not paths:
+            yield event.plain_result("原图下载失败或缓存文件已过期清理")
+            return
+
+        if (
+            pconfig is not None
+            and self._delivery.is_onebot(event)
+            and pconfig.AGGREGATION_MODE != "none"
+            and "image" in pconfig.AGGREGATION_CONTENTS
+        ):
+            messages = [
+                ("image", [Comp.Image.fromFileSystem(str(path))], path.stat().st_size if path.exists() else 0)
+                for path in paths
+            ]
+            async for output in self._delivery.send_onebot_outputs(event, messages):
+                yield output
+            return
+
+        for path in paths:
+            yield event.chain_result([Comp.Image.fromFileSystem(str(path))])
 
     # ==================== 确认下载入口 ====================
 
@@ -939,30 +1175,31 @@ class DeniaSharePlugin(Star):
             return True
 
     async def _confirm_entry(self, event: AstrMessageEvent):
-        try:
-            text = (event.message_str or "").strip()
-        except Exception:
-            return
-        match = CONFIRM_DOWNLOAD_PATTERN.match(text)
-        if match is None:
-            return
-        event.stop_event()
-        try:
+        with config_scope_for_event(event):
             try:
-                event.should_call_llm(False)
+                text = (event.message_str or "").strip()
             except Exception:
-                pass
-            async for r in self._confirm.handle(event, match.group(1)):
-                yield r
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.exception("[denia_share] 确认下载处理异常")
-            yield event.plain_result(
-                "❌ 确认下载失败（内部错误），详情见 AstrBot 日志"
-            )
-        finally:
+                return
+            match = CONFIRM_DOWNLOAD_PATTERN.match(text)
+            if match is None:
+                return
             event.stop_event()
+            try:
+                try:
+                    event.should_call_llm(False)
+                except Exception:
+                    pass
+                async for r in self._confirm.handle(event, match.group(1)):
+                    yield r
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("[denia_share] 确认下载处理异常")
+                yield event.plain_result(
+                    "❌ 确认下载失败（内部错误），详情见 AstrBot 日志"
+                )
+            finally:
+                event.stop_event()
 
     @filter.regex(r".*")
     async def telegram_link_handler(self, event: AstrMessageEvent, matched: re.Match | None = None):
@@ -970,51 +1207,55 @@ class DeniaSharePlugin(Star):
         links = telegram_message_links(event)
         if not links:
             return
-        if self._match_parser(event.message_str or "") is not None:
-            return
-        # Like JSON cards, a fallback event owns only the first supported link.
-        for link in links:
-            name = self._match_builtin_parser(link) or self._match_parser(link)
-            if name is None:
-                continue
-            async for output in self._process_url(_EventUrlWrapper(event, link), self.parsers[name]):
-                yield output
-            return
+        with config_scope_for_event(event):
+            if self._match_parser(event.message_str or "") is not None:
+                return
+            # Like JSON cards, a fallback event owns only the first supported link.
+            for link in links:
+                name = self._match_builtin_parser(link) or self._match_parser(link)
+                if name is None:
+                    continue
+                async for output in self._process_url(_EventUrlWrapper(event, link), self.parsers[name]):
+                    yield output
+                return
 
     @filter.regex(r".*")
     async def json_card_handler(self, event: AstrMessageEvent, matched: re.Match | None = None):
         """QQ 小程序分享卡片（Json 消息段 / 官方 B站卡片）里的链接解析"""
-        if not self._has_json_component(event):
-            link = self._official_bilibili_card_link(event)
-            parser = self.parsers.get("bilibili")
-            if not link or parser is None:
-                return
-            try:
-                parser.search_url(link)
-            except (SilentException, ParseException):
-                return
-            # 正文中的 B站链接 / BV 已由 bilibili_handler 接管，避免同一事件双发。
-            try:
-                parser.search_url(event.message_str or "")
-            except (SilentException, ParseException):
-                pass
-            else:
-                return
-            async for r in self._process_url(_EventUrlWrapper(event, link), parser):
-                yield r
-            return
-        links = self._prioritize_card_links(self._extract_links_from_event(event))
-        if not links:
-            return
-        for link in links:
-            for parser in self.parsers.values():
+        with config_scope_for_event(event):
+            if not self._has_json_component(event):
+                link = self._official_bilibili_card_link(event)
+                parser = None if self._is_platform_disabled_in_scope("bilibili") else self.parsers.get("bilibili")
+                if not link or parser is None:
+                    return
                 try:
                     parser.search_url(link)
-                    async for r in self._process_url(_EventUrlWrapper(event, link), parser):
-                        yield r
-                    return
                 except (SilentException, ParseException):
-                    continue
+                    return
+                # 正文中的 B站链接 / BV 已由 bilibili_handler 接管，避免同一事件双发。
+                try:
+                    parser.search_url(event.message_str or "")
+                except (SilentException, ParseException):
+                    pass
+                else:
+                    return
+                async for r in self._process_url(_EventUrlWrapper(event, link), parser):
+                    yield r
+                return
+            links = self._prioritize_card_links(self._extract_links_from_event(event))
+            if not links:
+                return
+            for link in links:
+                for parser in self.parsers.values():
+                    if self._is_platform_disabled_in_scope(self._error_platform(parser)):
+                        continue
+                    try:
+                        parser.search_url(link)
+                        async for r in self._process_url(_EventUrlWrapper(event, link), parser):
+                            yield r
+                        return
+                    except (SilentException, ParseException):
+                        continue
 
     def _prioritize_card_links(self, links: list[str]) -> list[str]:
         """卡片里的链接排序：**能在本地认定视频身份的排前面**。
@@ -1055,19 +1296,19 @@ class DeniaSharePlugin(Star):
         return ResultCache.result_cache_key(url)
 
     async def _process_url(
-        self, event: AstrMessageEvent, parser: Any
+        self,
+        event: AstrMessageEvent,
+        parser: Any,
+        *,
+        allow_without_at: bool = False,
+        bypass_dedup: bool = False,
     ) -> AsyncGenerator[MessageEventResult, None]:
         _DELIVERY_UNCERTAIN.set(False)
         from .core.diagnostics import store_for
         diagnostic = store_for(self).start('chat', self._error_platform(parser))
         diagnostic.stage('match', 'running')
         phase = 'match'
-        # 白名单 / 黑名单的唯一收口点：内置平台处理器、自定义解析器、
-        # JSON 卡片三条路径最后都走这里（/shot 截图与 /pixiv 搜索各自另有入口）。
-        if self._access_denied(event):
-            diagnostic.stage('match', 'skipped', 'blocked')
-            diagnostic.finish('skipped')
-            return
+        reaction = ReactionSession(event)
         # 这两个必须**在 try 之前**预置：下面的失败分支都要用它们撤销
         # 去重占位，而它们是在 try 里逐个赋值的。若 try 的第一行
         # ``result_cache_key(url)`` 就抛了（url 含孤立代理字符时
@@ -1083,7 +1324,23 @@ class DeniaSharePlugin(Star):
         # 步骤失败时撤销占位，会让下一个发同链接的人重新解析并**再发一张卡片** ——
         # 那正好是这个功能要消灭的事。
         delivered = False
+        _scope_cm = config_scope_for_event(event)
+        _scope_cm.__enter__()
         try:
+            # 白名单 / 黑名单的唯一收口点：内置平台处理器、自定义解析器、
+            # JSON 卡片三条路径最后都走这里（/shot 截图与 /pixiv 搜索各自另有入口）。
+            if self._access_denied(event):
+                diagnostic.stage('match', 'skipped', 'blocked')
+                diagnostic.finish('skipped')
+                return
+            if self._is_platform_disabled_in_scope(self._error_platform(parser)):
+                diagnostic.stage('match', 'skipped', 'skipped')
+                diagnostic.finish('skipped')
+                return
+            if not allow_without_at and should_skip_for_group_at(event):
+                diagnostic.stage('match', 'skipped', 'require_at')
+                diagnostic.finish('skipped')
+                return
             raw_message = event.message_str.strip()
             # **键必须来自「解析器实际匹配到的那一段」，不能自己抽 URL。**
             #
@@ -1132,6 +1389,7 @@ class DeniaSharePlugin(Star):
                     return
                 phase = 'parse'
                 diagnostic.stage('parse', 'running')
+                await reaction.start()
                 result = await parser.parse(keyword, searched)
                 diagnostic.stage('parse', 'ok')
                 async for r in self._confirm.offer(
@@ -1144,6 +1402,10 @@ class DeniaSharePlugin(Star):
                     searched=searched,
                 ):
                     yield r
+                self._interactions.record(event, self, cache_key, result)
+                source_msg = str(getattr(unwrap_event(event), "message_str", "") or matched).strip() or matched
+                await inject_parse_result_to_context(self.context, event, source_msg, result)
+                await reaction.finish("done")
                 diagnostic.stage('send', 'ok')
                 diagnostic.finish('ok')
                 return
@@ -1151,7 +1413,7 @@ class DeniaSharePlugin(Star):
             # ---- 同群重复链接去重 ----
             # 必须排在缓存查询**之前**：命中结果缓存时照旧要发卡片，而去重要的
             # 是「不再响应」。先查缓存的话第二个人的卡片就照发出来了，等于没去重。
-            if self._dedup_applies(event):
+            if not bypass_dedup and self._dedup_applies(event):
                 scope = self._event_scope(event)
                 # 短链（bv 藏在跳转后）先展开成实际匹配；展开结果后面直接拿去
                 # parse，所以这一跳就是 parse_short 本来要跳的那一次，不重复。
@@ -1189,6 +1451,7 @@ class DeniaSharePlugin(Star):
 
             phase = 'parse'
             diagnostic.stage('parse', 'running')
+            await reaction.start()
             result = self._get_cached_result(cache_key)
             if result is None:
                 result = await parser.parse(keyword, searched)
@@ -1209,6 +1472,7 @@ class DeniaSharePlugin(Star):
                 yield r
 
             if _DELIVERY_UNCERTAIN.get():
+                await reaction.finish(None)
                 diagnostic.stage('send', 'unknown', 'receipt_unknown')
                 diagnostic.finish('unknown')
                 if scope is not None and dedup_key is not None:
@@ -1216,11 +1480,16 @@ class DeniaSharePlugin(Star):
                 logger.info("[denia_share] 媒体投递状态未知，保留本次去重窗口但不记成功历史")
                 return
             if not delivered:
+                await reaction.finish("fail")
                 diagnostic.stage('send', 'error', 'send_failed')
                 diagnostic.finish('error')
                 self._forget_dedup(scope, dedup_key, False)
                 return
 
+            self._interactions.record(event, self, cache_key, result)
+            source_msg = str(getattr(unwrap_event(event), "message_str", "") or matched).strip() or matched
+            await inject_parse_result_to_context(self.context, event, source_msg, result)
+            await reaction.finish("done")
             # 交付完成后再记录：此时媒体都已落盘，记录里能带上真实文件名
             await self._record_history(result, self._render_cache.get(cache_key))
             has_error = any(s['state'] == 'error' for s in diagnostic.to_dict()['stages'])
@@ -1229,12 +1498,14 @@ class DeniaSharePlugin(Star):
             diagnostic.finish('error' if has_error else 'unknown' if queued else 'ok')
 
         except SilentException as e:
+            await reaction.finish(None)
             diagnostic.stage(phase, 'skipped', 'skipped')
             diagnostic.finish('skipped')
             # 「这条链接不归我管」是每条普通消息都会走到的正常流量，只在调试级留痕
             logger.debug(f"[denia_share] 静默跳过: {e.message}")
             self._forget_dedup(scope, dedup_key, delivered)
         except ParseException as e:
+            await reaction.finish("fail")
             diagnostic.stage(phase, 'error', 'parse_failed')
             diagnostic.finish('error')
             # 解析失败必须无条件留痕：Cookie 全失效、接口改版、被风控都走这条，
@@ -1246,9 +1517,10 @@ class DeniaSharePlugin(Star):
             # 已经交付出去了就别再报「处理出错」：卡片已经发到群里了，
             # 收尾步骤（记解析记录之类）失败不影响用户拿到了内容，
             # 再补一句报错只会让人以为这条链接没解析成功。
-            if not delivered and e.notify_prefix and self._send_errors:
+            if not delivered and e.notify_prefix and self._send_errors_enabled():
                 yield event.plain_result(f"{e.notify_prefix} {e.message}")
         except httpx.RequestError as e:
+            await reaction.finish("fail")
             diagnostic.stage(phase, 'error', 'network')
             diagnostic.finish('error')
             # 网络层故障（短链展开的 ConnectError / TimeoutException 等）单独归一类：
@@ -1261,22 +1533,26 @@ class DeniaSharePlugin(Star):
             )
             # 失败就撤占位（见 _forget_dedup：未交付才撤），下一个人能重试。
             self._forget_dedup(scope, dedup_key, delivered)
-            if not delivered and self._send_errors:
+            if not delivered and self._send_errors_enabled():
                 # 不回显异常原文 / URL：只说明「这次没拿到内容、是网络问题」
                 yield event.plain_result("❌ 网络请求失败，请检查网络或稍后重试")
         except Exception as e:
+            await reaction.finish("fail")
             diagnostic.stage(phase, 'error', 'parse_failed' if phase == 'parse' else 'send_failed')
             diagnostic.finish('error')
             logger.exception("解析异常")
             self._forget_dedup(scope, dedup_key, delivered)
-            if not delivered and self._send_errors:
+            if not delivered and self._send_errors_enabled():
                 # 不回显异常原文：里面常带完整 URL 与容器内本地路径
                 yield event.plain_result(
                     f"❌ 处理出错（{type(e).__name__}），详情见 AstrBot 日志"
                 )
         finally:
-            if diagnostic.status == 'running':
-                diagnostic.finish('unknown')
+            try:
+                if diagnostic.status == 'running':
+                    diagnostic.finish('unknown')
+            finally:
+                _scope_cm.__exit__(None, None, None)
 
     # ---- 同群重复链接去重的辅助 ----
 
@@ -1617,9 +1893,65 @@ class DeniaSharePlugin(Star):
 
     # ==================== 配置热生效 ====================
 
+    def _send_errors_enabled(self) -> bool:
+        try:
+            cfg = get_config()
+            if cfg.has_override("SEND_ERROR_MESSAGES"):
+                return cfg.SEND_ERROR_MESSAGES
+        except Exception:
+            pass
+        return bool(getattr(self, "_send_errors", False))
+
+    def _screenshot_fallback_enabled(self) -> bool:
+        try:
+            cfg = get_config()
+            if cfg.has_override("SCREENSHOT_FALLBACK"):
+                return cfg.SCREENSHOT_FALLBACK
+        except Exception:
+            pass
+        return bool(getattr(self, "_screenshot_fallback", False))
+
+    @staticmethod
+    def _is_platform_disabled_in_scope(platform_key: str) -> bool:
+        if not platform_key:
+            return False
+        try:
+            cfg = get_config()
+            if not cfg.has_override("DISABLED_PLATFORMS"):
+                return False
+            return platform_key in cfg.DISABLED_PLATFORMS
+        except Exception:
+            return False
+
+    def _renderer_for_config(self, pconfig: Any):
+        base = getattr(self, "_renderer", None)
+        has_render = getattr(pconfig, "has_render_override", None)
+        if base is None or not callable(has_render) or not has_render():
+            return base
+        opts = pconfig.renderer_options()
+        key = tuple(sorted((k, repr(v)) for k, v in opts.items()))
+        cache = getattr(self, "_scoped_renderers", None)
+        if cache is None:
+            cache = {}
+            self._scoped_renderers = cache
+        renderer = cache.get(key)
+        if renderer is None:
+            if len(cache) >= 16:
+                cache.pop(next(iter(cache)), None)
+            renderer = ShareCardRenderer(self.cache_dir, **opts)
+            cache[key] = renderer
+        return renderer
+
     def refresh_card_renderer(self) -> None:
         self._render_cache.clear()
-        self._renderer = ShareCardRenderer(self.cache_dir, **get_config().renderer_options())
+        scoped = getattr(self, "_scoped_renderers", None)
+        if isinstance(scoped, dict):
+            scoped.clear()
+        try:
+            cfg = get_global_config()
+        except Exception:
+            cfg = get_config()
+        self._renderer = ShareCardRenderer(self.cache_dir, **cfg.renderer_options())
 
     async def apply_runtime_config(self) -> dict[str, Any]:
         """按最新配置重建运行时组件。
@@ -1628,7 +1960,7 @@ class DeniaSharePlugin(Star):
         这里负责重建那些「构造时把配置读死」的对象（解析器表、渲染器、截图服务、
         下载器参数），让网页端保存后不需要重载插件。
         """
-        pconfig = get_config()
+        pconfig = get_global_config()
         summary: dict[str, Any] = {"rebuilt": False}
 
         self.disabled_platforms = pconfig.DISABLED_PLATFORMS
@@ -1647,6 +1979,7 @@ class DeniaSharePlugin(Star):
             self._render_cache.clear()
             self._link_dedup.clear()
             self._confirm.invalidate_all("cache_dir")
+            self._interactions.clear()
             logger.info(f"[denia_share] 媒体缓存目录已切换到 {self.cache_dir}")
         summary["cache_dir"] = str(self.cache_dir)
         summary["cache_dir_source"] = self.cache_dir_source
@@ -1739,6 +2072,7 @@ class DeniaSharePlugin(Star):
         # 确认下载：权限每次实时读取，这里只按相关配置（模式/输出/限额/平台）
         # 失效 pending；无关保存不会清掉任何人的待确认项。
         self._confirm.refresh_config()
+        await self._sync_llm_tools()
 
         summary["rebuilt"] = True
         summary["platforms"] = sorted(self.parsers)
@@ -1755,6 +2089,8 @@ class DeniaSharePlugin(Star):
     def _match_parser(self, url: str) -> str | None:
         """找出能处理该 URL 的解析器名，没有则返回 None。"""
         for name, parser in self.parsers.items():
+            if self._is_platform_disabled_in_scope(name):
+                continue
             try:
                 parser.search_url(url)
                 return name
@@ -1770,7 +2106,7 @@ class DeniaSharePlugin(Star):
         解析器接过去 —— README 承诺过自定义解析器可以「改掉某个内置平台的行为」。
         """
         for name, parser in self.parsers.items():
-            if is_custom_platform(name):
+            if is_custom_platform(name) or self._is_platform_disabled_in_scope(name):
                 continue
             try:
                 parser.search_url(url)
@@ -2304,7 +2640,114 @@ class DeniaSharePlugin(Star):
         self._render_cache.clear()
         self._link_dedup.clear()
         self._confirm.invalidate_all("cache_cleared")
+        self._interactions.clear()
         yield event.plain_result(f"🧹 已清空 {cleaned} 个缓存文件")
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command("denia_group")
+    async def denia_group_command(self, event: AstrMessageEvent):
+        """分群稀疏配置 /denia_group <list|keys|set|unset|clear>"""
+        raw = (event.message_str or "").strip()
+        tokens = raw.split()
+        args = tokens[1:] if len(tokens) > 1 else ["list"]
+        action = args[0].lower()
+        rest = args[1:]
+        try:
+            groups = get_global_config().groups
+        except Exception:
+            yield event.plain_result("❌ 配置尚未初始化")
+            return
+
+        if action == "keys":
+            yield event.plain_result(
+                "支持按群覆写的配置项（零重解析代价）：\n" + "、".join(GROUP_OVERRIDABLE_KEYS)
+            )
+            return
+
+        if action == "list":
+            profiles = groups.list_profiles()
+            if not profiles:
+                yield event.plain_result("当前未配置任何分群稀疏覆写，全部会话继承全局默认。")
+                return
+            lines = [f"已配置 {len(profiles)} 个分群稀疏覆写："]
+            for prof in profiles:
+                title = f"{prof['label']} ({prof['scope_id']})" if prof.get("label") else prof["scope_id"]
+                lines.append(f"- {title}: {json.dumps(prof['overrides'], ensure_ascii=False)}")
+            yield event.plain_result("\n".join(lines))
+            return
+
+        current_gid = ""
+        getter = getattr(event, "get_group_id", None)
+        if callable(getter):
+            try:
+                current_gid = str(getter() or "").strip()
+            except Exception:
+                current_gid = ""
+
+        if action == "clear":
+            scope = rest[0] if rest else current_gid
+            if not scope:
+                yield event.plain_result("用法: /denia_group clear [群号或UMO]")
+                return
+            ok = groups.delete_profile(scope)
+            yield event.plain_result("✅ 已清除分群覆写，恢复继承全局" if ok else "ℹ️ 未找到该分群覆写")
+            return
+
+        if action == "unset":
+            if not rest:
+                yield event.plain_result("用法: /denia_group unset [群号或UMO] <配置键>")
+                return
+            first_upper = rest[0].upper()
+            if len(rest) == 1 or is_group_overridable(first_upper):
+                scope, key = current_gid, first_upper
+            else:
+                scope, key = rest[0], rest[1].upper()
+            if not scope:
+                yield event.plain_result("私聊或未指定作用域时请传入群号或完整 UMO")
+                return
+            changed, errors, _ = groups.upsert_overrides(scope, unset=[key])
+            if errors:
+                yield event.plain_result(f"❌ {errors[0]}")
+                return
+            yield event.plain_result(f"✅ 已取消 {scope} 的 {key}" if changed else f"ℹ️ {scope} 未配置 {key}")
+            return
+
+        if action == "set":
+            if len(rest) < 2:
+                yield event.plain_result("用法: /denia_group set [群号或UMO] <配置键> <值>")
+                return
+            first_upper = rest[0].upper()
+            if is_group_overridable(first_upper):
+                scope, key, val_raw = current_gid, first_upper, " ".join(rest[1:])
+            elif len(rest) >= 3:
+                scope, key, val_raw = rest[0], rest[1].upper(), " ".join(rest[2:])
+            else:
+                yield event.plain_result("用法: /denia_group set [群号或UMO] <配置键> <值>")
+                return
+            if not scope:
+                yield event.plain_result("私聊或未指定作用域时请传入群号或完整 UMO")
+                return
+            if val_raw.strip() in {"[]", "-", "空"}:
+                val: Any = []
+            else:
+                val = val_raw
+            changed, errors, current = groups.upsert_overrides(scope, {key: val})
+            if errors:
+                yield event.plain_result(f"❌ {'；'.join(errors)}")
+                return
+            yield event.plain_result(
+                f"✅ 已保存 {scope}: {key}={json.dumps(current.get(key), ensure_ascii=False)}"
+            )
+            return
+
+        yield event.plain_result(
+            "用法：\n"
+            "/denia_group list\n"
+            "/denia_group keys\n"
+            "/denia_group set [群号或UMO] <键> <值>\n"
+            "/denia_group unset [群号或UMO] <键>\n"
+            "/denia_group clear [群号或UMO]"
+        )
 
     async def terminate(self):
         # 先取消确认协程并等它们退出，避免下载器 / 缓存目录关闭后仍在下载发送。

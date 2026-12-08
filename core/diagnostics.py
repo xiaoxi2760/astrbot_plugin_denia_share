@@ -84,6 +84,7 @@ KNOWN_PLATFORMS: frozenset[str] = frozenset(
         "pixiv",
         "steam",
         "xiaoheihe",
+        "coolapk",
         "netease",
         "qqmusic",
     }

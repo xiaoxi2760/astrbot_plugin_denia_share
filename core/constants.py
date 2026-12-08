@@ -46,6 +46,7 @@ class PlatformEnum(str, Enum):
     WEIBO = "weibo"
     XIAOHONGSHU = "xiaohongshu"
     XIAOHEIHE = "xiaoheihe"
+    COOLAPK = "coolapk"
     NETEASE = "netease"
     QQMUSIC = "qqmusic"
 
@@ -96,6 +97,7 @@ PLATFORMS: Final[dict[str, PlatformMeta]] = {
     "pixiv": PlatformMeta("pixiv", "Pixiv"),
     "steam": PlatformMeta("steam", "Steam"),
     "xiaoheihe": PlatformMeta("xiaoheihe", "小黑盒"),
+    "coolapk": PlatformMeta("coolapk", "酷安"),
     "netease": PlatformMeta("netease", "网易云音乐"),
     "qqmusic": PlatformMeta("qqmusic", "QQ音乐"),
 }

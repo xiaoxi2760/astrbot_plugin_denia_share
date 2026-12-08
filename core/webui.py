@@ -35,7 +35,8 @@ from astrbot.api import logger
 
 from .budget import share_download_budget
 from .card_renderer import LAYOUT_NAMES, ShareCardRenderer
-from .config import config_meta_payload, get_config, verify_schema_alignment
+from .config import config_meta_payload, get_config, get_global_config, verify_schema_alignment
+from .group_config import GROUP_OVERRIDABLE_KEYS
 from .constants import (
     PLATFORM_DISPLAY_NAMES,
     is_custom_platform,
@@ -292,6 +293,9 @@ class WebUIApi:
             ("/config", self.get_config, ("GET",), "读取全部配置项"),
             ("/config", self.save_config, ("POST",), "保存配置项"),
             ("/config/reset", self.reset_config, ("POST",), "恢复默认配置"),
+            ("/groups", self.list_groups, ("GET",), "分群稀疏配置列表"),
+            ("/groups/save", self.save_group, ("POST",), "保存分群稀疏配置"),
+            ("/groups/delete", self.delete_group, ("POST",), "删除分群稀疏配置"),
             ("/credentials", self.credentials, ("GET",), "凭据状态"),
             ("/credentials/import", self.import_credential, ("POST",), "导入并保存凭据"),
             ("/credentials/check", self.check_credential, ("POST",), "检查凭据"),
@@ -435,7 +439,7 @@ class WebUIApi:
 
     async def overview(self):
         plugin = self.plugin
-        pconfig = get_config()
+        pconfig = get_global_config()
 
         platforms = [
             {
@@ -514,7 +518,7 @@ class WebUIApi:
     # ==================== 配置 ==================== #
 
     async def get_config(self):
-        pconfig = get_config()
+        pconfig = get_global_config()
         try:
             language = query_arg("lang")
         except RuntimeError:
@@ -653,7 +657,7 @@ class WebUIApi:
         if not isinstance(values, dict) or not values:
             return _error("没有需要保存的配置项")
 
-        pconfig = get_config()
+        pconfig = get_global_config()
         changed, errors = pconfig.apply_updates(values)
         runtime: dict[str, Any] = {}
         runtime_ok = True
@@ -676,7 +680,7 @@ class WebUIApi:
         )
 
     async def reset_config(self):
-        pconfig = get_config()
+        pconfig = get_global_config()
         changed = pconfig.reset_to_defaults()
         errors: list[str] = []
         # reset_to_defaults 只返回变更键；显式保存以检查落盘失败，也支持原值重试。
@@ -741,7 +745,7 @@ class WebUIApi:
         if name not in PLATFORM_DISPLAY_NAMES:
             return _error("未知平台")
 
-        pconfig = get_config()
+        pconfig = get_global_config()
         disabled = [item for item in pconfig.DISABLED_PLATFORMS if item != name]
         if not enabled:
             disabled.append(name)
@@ -765,7 +769,7 @@ class WebUIApi:
                 "changed": changed,
                 "errors": errors,
                 "runtime": runtime,
-                "disabled_platforms": get_config().DISABLED_PLATFORMS,
+                "disabled_platforms": get_global_config().DISABLED_PLATFORMS,
                 "enabled": name in self.plugin.parsers,
             }
         )
@@ -1660,6 +1664,71 @@ class WebUIApi:
         if not ok:
             return _error("清除 Cookie 失败，请检查插件数据目录权限", 500)
         return _json_response({"configured": False})
+
+    # ==================== 分群稀疏配置 ==================== #
+
+    async def list_groups(self):
+        pconfig = get_global_config()
+        try:
+            language = query_arg("lang")
+        except RuntimeError:
+            language = ""
+        meta = config_meta_payload(language)
+        overridable_set = set(GROUP_OVERRIDABLE_KEYS)
+        overridable_items = [
+            item for item in meta.get("items", ()) if item.get("key") in overridable_set
+        ]
+        return _json_response(
+            {
+                "overridable_keys": list(GROUP_OVERRIDABLE_KEYS),
+                "overridable_items": overridable_items,
+                "profiles": pconfig.groups.list_profiles(),
+                "seen_scopes": pconfig.groups.list_seen_scopes(),
+            }
+        )
+
+    async def save_group(self):
+        body = await get_json_body()
+        if not isinstance(body, dict):
+            return _error("提交内容不是对象")
+        scope_id = str(body.get("scope_id") or "").strip()
+        if not scope_id:
+            return _error("缺少群组标识（群号或完整 UMO）")
+        updates = body.get("overrides")
+        unset = body.get("unset")
+        label = body.get("label")
+        pconfig = get_global_config()
+        changed, errors, current = pconfig.groups.upsert_overrides(
+            scope_id,
+            updates,
+            unset=unset if isinstance(unset, list) else None,
+            label=label if label is None or isinstance(label, str) else str(label),
+        )
+        if errors:
+            return _error("；".join(errors))
+        return _json_response(
+            {
+                "changed": changed,
+                "errors": [],
+                "profile": pconfig.groups.get_profile(scope_id),
+                "profiles": pconfig.groups.list_profiles(),
+                "overrides": current,
+            }
+        )
+
+    async def delete_group(self):
+        body = await get_json_body()
+        scope_id = str(body.get("scope_id") or "").strip() if isinstance(body, dict) else ""
+        if not scope_id:
+            return _error("缺少群组标识（群号或完整 UMO）")
+        pconfig = get_global_config()
+        deleted = pconfig.groups.delete_profile(scope_id)
+        return _json_response(
+            {
+                "deleted": deleted,
+                "profiles": pconfig.groups.list_profiles(),
+            }
+        )
 
     # ==================== 工具 ==================== #
 

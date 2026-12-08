@@ -59,6 +59,7 @@ _ICON_DIR: Path = Path(__file__).resolve().parent.parent / "resources" / "platfo
 #: 平台键 → 资源文件名。
 PLATFORM_ICONS: dict[str, str] = {
     "youtube": "youtube.png",
+    "coolapk": "coolapk.png",
     "qqmusic": "qqmusic.png",
     "netease": "netease.png",
     "kugou": "kugou.png",
@@ -90,6 +91,9 @@ _ALIASES: dict[str, str] = {
     "kg": "kugou",
     "酷狗": "kugou",
     "酷狗音乐": "kugou",
+    # 酷安
+    "coolapk": "coolapk",
+    "酷安": "coolapk",
 }
 
 #: 单张图标的最大边长上限，防止调用方传入离谱的尺寸把内存撑爆。

@@ -28,6 +28,7 @@ from .github import GitHubParser
 from .pixiv import PixivParser
 from .steam import SteamParser
 from .xiaoheihe.parser import XiaoheiheParser
+from .coolapk.parser import CoolapkParser
 
 # bilibili 单独兜底：它是本包唯一带第三方强依赖的解析器（bilibili-api-python，
 # GPL-3.0-or-later）。原先它在顶层裸 import，一旦这个依赖装不上、版本不兼容或
@@ -86,4 +87,5 @@ __all__ = [
     "PixivParser",
     "SteamParser",
     "XiaoheiheParser",
+    "CoolapkParser",
 ]

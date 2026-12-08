@@ -232,15 +232,22 @@ class DeliveryService:
         render_path: Path | None = None
         if card_on:
             stage('render', 'running')
+            renderer = (
+                self._plugin._renderer_for_config(pconfig)
+                if hasattr(self._plugin, "_renderer_for_config")
+                else self._plugin._renderer
+            )
+            use_global_cache = renderer is self._plugin._renderer
             try:
-                render_path = await self._plugin._renderer.render(
-                    result, cache_key=cache_key,
-                    existing=self._plugin._render_cache.get(cache_key),
+                render_path = await renderer.render(
+                    result,
+                    cache_key=cache_key,
+                    existing=self._plugin._render_cache.get(cache_key) if use_global_cache else None,
                 )
             except Exception:
                 render_path = None
                 logger.warning("[denia_share] 卡片渲染失败，继续发送已勾选的其他输出", exc_info=True)
-            if render_path is not None:
+            if render_path is not None and use_global_cache:
                 self._plugin._remember_render(cache_key, render_path)
             stage('render', 'ok' if render_path is not None else 'error', '' if render_path is not None else 'render_failed')
         else:

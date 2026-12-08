@@ -48,6 +48,7 @@
           "pixiv",
           "steam",
           "xiaoheihe",
+          "coolapk",
           "netease",
           "qqmusic"
         ],
@@ -65,6 +66,7 @@
           "Pixiv",
           "Steam",
           "小黑盒",
+          "酷安",
           "网易云音乐",
           "QQ音乐"
         ]
@@ -105,6 +107,41 @@
         "min": 1,
         "max": 50,
         "unit": "张"
+      },
+      "REPLY_PARSE_ENABLED": {
+        "description": "引用消息触发解析",
+        "type": "bool",
+        "default": true,
+        "invisible": true,
+        "hint": "开启后，引用含链接或分享卡片的消息并 @ 机器人或发「解析」即可触发解析；配合「群聊仅 @ 触发解析」使用效果更佳"
+      },
+      "REPLY_CARD_ACTIONS_ENABLED": {
+        "description": "回复卡片取原图与链接",
+        "type": "bool",
+        "default": true,
+        "invisible": true,
+        "hint": "开启后，引用插件发出的分享卡片并回复「原图」或「链接」即可按需获取该次解析的完整原图或原始链接"
+      },
+      "REACTION_ENABLED": {
+        "description": "解析状态表情回应",
+        "type": "bool",
+        "default": true,
+        "invisible": true,
+        "hint": "开启后，开始解析时给原消息贴「处理中」表情，完成或失败时切换状态表情（OneBot 走原生贴表情接口，Telegram/Discord/飞书走平台原生回应，不支持的平台静默跳过）"
+      },
+      "REQUIRE_AT_IN_GROUP": {
+        "description": "群聊仅 @ 触发解析",
+        "type": "bool",
+        "default": false,
+        "invisible": true,
+        "hint": "开启后，群聊中的链接与分享卡片必须 @ 机器人（或使用唤醒前缀）才会自动解析；私聊与显式指令不受影响"
+      },
+      "LLM_CONTEXT_INJECT_ENABLED": {
+        "description": "解析结果写入 AI 对话上下文",
+        "type": "bool",
+        "default": false,
+        "invisible": true,
+        "hint": "开启后，成功解析的链接摘要（平台、标题、作者、正文与链接）会追加到当前会话的 AstrBot 对话历史，方便群友发完链接后直接向 AI 提问或总结"
       }
     },
     "invisible": false
@@ -320,6 +357,13 @@
         "default": "听",
         "invisible": true,
         "hint": "听1 或听 1 发送列表第1首音频，不附带解析卡片。可用逗号配置其他选歌别名。"
+      },
+      "LLM_MUSIC_SEARCH_TOOL_ENABLED": {
+        "description": "启用 AI 搜歌工具（search_music）",
+        "type": "bool",
+        "default": false,
+        "invisible": true,
+        "hint": "开启后，允许 AstrBot 对话模型调用 search_music 搜索歌曲并返回带编号列表（仅列出候选、不自动播放，用户可接着发「听1」播放，自带 5 秒冷却）。"
       },
       "NETEASE_CK": {
         "description": "网易云 Cookie",
@@ -1065,6 +1109,13 @@
         "default": false,
         "invisible": true,
         "hint": "开启后「小黑盒」的接口请求与媒体下载才走上面的代理地址；关闭时不使用插件代理，环境变量代理仍可能生效。代理地址留空时本开关无效"
+      },
+      "PROXY_COOLAPK": {
+        "description": "酷安",
+        "type": "bool",
+        "default": false,
+        "invisible": true,
+        "hint": "开启后「酷安」的接口请求与媒体下载才走上面的代理地址；关闭时不使用插件代理，环境变量代理仍可能生效。代理地址留空时本开关无效"
       },
       "PROXY_NETEASE": {
         "description": "网易云音乐",

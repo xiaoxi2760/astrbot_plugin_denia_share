@@ -296,6 +296,7 @@ PLATFORM_COLORS = {
     "acfun": "#FD4C5D",
     "nga": "#66C0F4",
     "xiaoheihe": "#E6A73A",
+    "coolapk": "#11AB60",
     "youtube": "#FF4E45",
     "tiktok": "#2EF2EE",
     "website": "#8B7CF6",

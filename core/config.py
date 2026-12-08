@@ -12,16 +12,23 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import json
 import re
 from functools import cache
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from .constants import PLATFORMS
+from .group_config import GroupConfigManager, is_render_override_key
 from .webui_themes import CARD_STYLES, WebUIThemeError
 
 _config = None
+_active_config_var: ContextVar["ParserConfig | None"] = ContextVar(
+    "denia_share_active_config",
+    default=None,
+)
 
 _HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 
@@ -218,6 +225,11 @@ CONFIG_META: tuple[dict[str, Any], ...] = (
         "hint": "听1 或听 1 发送列表第1首音频，不附带解析卡片。可用逗号配置其他选歌别名。",
     },
     {
+        "key": "LLM_MUSIC_SEARCH_TOOL_ENABLED", "group": "音乐设置", "subgroup": "AI 与对话联动",
+        "label": "启用 AI 搜歌工具（search_music）", "type": "bool", "default": False,
+        "hint": "开启后，允许 AstrBot 对话模型调用 search_music 搜索歌曲并返回带编号列表（仅列出候选、不自动播放，用户可接着发「听1」播放，自带 5 秒冷却）。",
+    },
+    {
         "key": "NETEASE_CK", "group": "音乐设置", "label": "网易云 Cookie",
         "type": "text", "default": "", "secret": True,
         "hint": "在上方账号凭据导入 MUSIC_U 或完整 Cookie，会员歌曲按账号实际权限获取。扫码不可用时可直接导入。",
@@ -267,6 +279,51 @@ CONFIG_META: tuple[dict[str, Any], ...] = (
         "type": "bool",
         "default": False,
         "hint": "关闭则只写日志、不在群里刷报错。排查问题时可临时打开",
+    },
+    {
+        "key": "REPLY_PARSE_ENABLED",
+        "group": "解析设置",
+        "subgroup": "交互体验",
+        "label": "引用消息触发解析",
+        "type": "bool",
+        "default": True,
+        "hint": "开启后，引用含链接或分享卡片的消息并 @ 机器人或发「解析」即可触发解析；配合「群聊仅 @ 触发解析」使用效果更佳",
+    },
+    {
+        "key": "REPLY_CARD_ACTIONS_ENABLED",
+        "group": "解析设置",
+        "subgroup": "交互体验",
+        "label": "回复卡片取原图与链接",
+        "type": "bool",
+        "default": True,
+        "hint": "开启后，引用插件发出的分享卡片并回复「原图」或「链接」即可按需获取该次解析的完整原图或原始链接",
+    },
+    {
+        "key": "REACTION_ENABLED",
+        "group": "解析设置",
+        "subgroup": "交互体验",
+        "label": "解析状态表情回应",
+        "type": "bool",
+        "default": True,
+        "hint": "开启后，开始解析时给原消息贴「处理中」表情，完成或失败时切换状态表情（OneBot 走原生贴表情接口，Telegram/Discord/飞书走平台原生回应，不支持的平台静默跳过）",
+    },
+    {
+        "key": "REQUIRE_AT_IN_GROUP",
+        "group": "解析设置",
+        "subgroup": "交互体验",
+        "label": "群聊仅 @ 触发解析",
+        "type": "bool",
+        "default": False,
+        "hint": "开启后，群聊中的链接与分享卡片必须 @ 机器人（或使用唤醒前缀）才会自动解析；私聊与显式指令不受影响",
+    },
+    {
+        "key": "LLM_CONTEXT_INJECT_ENABLED",
+        "group": "解析设置",
+        "subgroup": "AI 与对话联动",
+        "label": "解析结果写入 AI 对话上下文",
+        "type": "bool",
+        "default": False,
+        "hint": "开启后，成功解析的链接摘要（平台、标题、作者、正文与链接）会追加到当前会话的 AstrBot 对话历史，方便群友发完链接后直接向 AI 提问或总结",
     },
     # ---------------- 权限控制 ---------------- #
     # 名单是**逗号分隔的字符串**，不是列表：本插件的配置是扁平键值，
@@ -1493,14 +1550,55 @@ class ParserConfig:
         cache_dir: Path,
         config_dir: Path,
         theme_manager: Any = None,
+        *,
+        overrides: dict[str, Any] | None = None,
+        group_manager: GroupConfigManager | None = None,
+        parent: "ParserConfig | None" = None,
     ):
         self._cfg = astrbot_config
         self.cache_dir = cache_dir
         self.config_dir = config_dir
         self.theme_manager = theme_manager
+        self._overrides: dict[str, Any] | None = dict(overrides) if overrides else None
+        self.groups: GroupConfigManager = (
+            group_manager if group_manager is not None else GroupConfigManager(config_dir)
+        )
+        self._parent = parent
+
+    def has_overrides(self) -> bool:
+        return bool(self._overrides)
+
+    def has_override(self, key: str) -> bool:
+        return self._overrides is not None and key in self._overrides
+
+    def has_render_override(self) -> bool:
+        return bool(self._overrides and any(is_render_override_key(k) for k in self._overrides))
+
+    def scoped(
+        self,
+        umo: str | None = None,
+        group_id: str | None = None,
+    ) -> tuple[str | None, "ParserConfig"]:
+        """返回合入当前群组覆写后的配置视图；无覆写时零开销直接返回自身。"""
+        matched_scope, overrides = self.groups.resolve_overrides(umo, group_id)
+        if not overrides:
+            return matched_scope, self
+        return matched_scope, ParserConfig(
+            self._cfg,
+            self.cache_dir,
+            self.config_dir,
+            self.theme_manager,
+            overrides=overrides,
+            group_manager=self.groups,
+            parent=self,
+        )
 
     def _cfg_get(self, key: str, default: Any = None) -> Any:
-        """优先读分组配置，回退到扁平旧配置。"""
+        """优先分群覆写，再读分组配置，最后回退扁平旧配置。"""
+        if self._overrides is not None and key in self._overrides:
+            return self._overrides[key]
+        if self._parent is not None and "_cfg_get" in getattr(self._parent, "__dict__", {}):
+            return self._parent._cfg_get(key, default)
         if key in _FLAG_CHOICE:
             group_cfg = self._cfg.get("输出模式")
             choice, name = _FLAG_CHOICE[key]
@@ -2338,10 +2436,55 @@ class ParserConfig:
 
     # ---------------- 行为与调试 ---------------- #
 
+    def _bool_option(self, key: str, default: bool) -> bool:
+        value = self._cfg_get(key, default)
+        if value is None:
+            return default
+        if isinstance(value, str):
+            text = value.strip().lower()
+            if not text:
+                return default
+            if text in {"true", "1", "yes", "on"}:
+                return True
+            if text in {"false", "0", "no", "off"}:
+                return False
+            return default
+        return bool(value)
+
     @property
     def SEND_ERROR_MESSAGES(self) -> bool:
         """解析失败时是否向对话发送错误提示（关闭则只记日志，群里更安静）。"""
         return bool(self._cfg_get("SEND_ERROR_MESSAGES", False))
+
+    @property
+    def REPLY_PARSE_ENABLED(self) -> bool:
+        """是否允许引用含链接/卡片的消息后 @ 机器人或发「解析」触发解析。"""
+        return self._bool_option("REPLY_PARSE_ENABLED", True)
+
+    @property
+    def REPLY_CARD_ACTIONS_ENABLED(self) -> bool:
+        """是否允许回复插件分享卡片发送「原图」或「链接」取回原件。"""
+        return self._bool_option("REPLY_CARD_ACTIONS_ENABLED", True)
+
+    @property
+    def REACTION_ENABLED(self) -> bool:
+        """是否在解析开始与结束/失败时给原消息贴状态表情回应。"""
+        return self._bool_option("REACTION_ENABLED", True)
+
+    @property
+    def REQUIRE_AT_IN_GROUP(self) -> bool:
+        """群聊自动解析链接与分享卡片时，是否要求先 @ 机器人或带唤醒前缀。"""
+        return self._bool_option("REQUIRE_AT_IN_GROUP", False)
+
+    @property
+    def LLM_CONTEXT_INJECT_ENABLED(self) -> bool:
+        """是否把成功解析的结果摘要写入当前 AstrBot AI 对话历史。"""
+        return self._bool_option("LLM_CONTEXT_INJECT_ENABLED", False)
+
+    @property
+    def LLM_MUSIC_SEARCH_TOOL_ENABLED(self) -> bool:
+        """是否启用供给 AstrBot AI 调用的 search_music 搜歌工具。"""
+        return self._bool_option("LLM_MUSIC_SEARCH_TOOL_ENABLED", False)
 
     @property
     def TWITTER_MEDIA_PROXY_BASE(self) -> str:
@@ -2392,8 +2535,62 @@ def init_config(
     return _config
 
 
-def get_config() -> ParserConfig:
+def get_global_config() -> ParserConfig:
+    """始终返回全局配置实例（供 WebUI 等管理入口使用，不受当前请求作用域影响）。"""
     global _config
     if _config is None:
         raise RuntimeError("ParserConfig not initialized yet")
     return _config
+
+
+def get_config() -> ParserConfig:
+    """返回当前上下文生效的配置（有分群覆写作用域则返回覆写视图，否则返回全局配置）。"""
+    active = _active_config_var.get()
+    if active is not None:
+        return active
+    return get_global_config()
+
+
+@contextmanager
+def config_scope(
+    umo: str | None = None,
+    group_id: str | None = None,
+    *,
+    label: str = "",
+) -> Iterator[ParserConfig | None]:
+    """绑定当前协程链路的分群稀疏覆写配置视图；退出时自动还原。"""
+    global _config
+    base = _config
+    if base is None:
+        yield None
+        return
+    if group_id or (umo and "group" in str(umo).lower()):
+        base.groups.observe_scope(umo, group_id, label=label)
+    _, scoped_cfg = base.scoped(umo, group_id)
+    token = _active_config_var.set(scoped_cfg)
+    try:
+        yield scoped_cfg
+    finally:
+        _active_config_var.reset(token)
+
+
+@contextmanager
+def config_scope_for_event(event: Any) -> Iterator[ParserConfig | None]:
+    """从 AstrBot 消息事件（或 _EventUrlWrapper）自动解析分群并绑定作用域。"""
+    current = event
+    for _ in range(4):
+        inner = getattr(current, "_event", None)
+        if inner is None or inner is current:
+            break
+        current = inner
+    umo = str(getattr(current, "unified_msg_origin", "") or "").strip() or None
+    gid: str | None = None
+    getter = getattr(current, "get_group_id", None)
+    if callable(getter):
+        try:
+            raw_gid = str(getter() or "").strip()
+            gid = raw_gid or None
+        except Exception:
+            gid = None
+    with config_scope(umo, gid) as scoped_cfg:
+        yield scoped_cfg

@@ -34,6 +34,7 @@ _ASSETS: tuple[tuple[str, str], ...] = (
     ("platforms/acfun.png", "image/png"),
     ("platforms/nga.png", "image/png"),
     ("platforms/xiaoheihe.png", "image/png"),
+    ("platforms/coolapk.png", "image/png"),
     ("platforms/netease.png", "image/png"),
     ("platforms/qqmusic.png", "image/png"),
     ("platforms/kugou.png", "image/png"),
