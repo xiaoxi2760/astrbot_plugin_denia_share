@@ -8,10 +8,10 @@ from msgspec import Struct, convert, field
 
 class AuthorInfo(Struct):
     name: str
-    face: str
-    mid: int
-    pub_time: str
-    pub_ts: int | str
+    face: str = ""
+    mid: int = 0
+    pub_time: str = ""
+    pub_ts: int | str = 0
 
 
 class VideoArchive(Struct):
@@ -42,14 +42,24 @@ class OpusImage(Struct):
 
 
 class OpusSummary(Struct):
-    text: str
+    text: str = ""
 
 
 class OpusContent(Struct):
-    jump_url: str
-    pics: list[OpusImage]
-    summary: OpusSummary
+    jump_url: str = ""
+    pics: list[OpusImage] = field(default_factory=list)
+    summary: OpusSummary | None = None
     title: str | None = None
+
+
+class ArticleMajor(Struct):
+    """专栏类型动态的 major.article 结构。"""
+
+    id: int = 0
+    title: str = ""
+    desc: str = ""
+    covers: list[str] = field(default_factory=list)
+    jump_url: str = ""
 
 
 class DrawItem(Struct):
@@ -70,6 +80,7 @@ class DynamicMajor(Struct):
     # MAJOR_TYPE_DRAW（九宫格图集）走这个字段。原先没声明它，于是九宫格动态
     # 只发出文字、图片全丢，而且**零警告** —— 和「抖音图集变成视频」同一类问题。
     draw: DrawContent | None = None
+    article: ArticleMajor | None = None
 
     @property
     def title(self) -> str | None:
@@ -77,14 +88,18 @@ class DynamicMajor(Struct):
             return self.archive.title
         if self.type == "MAJOR_TYPE_OPUS" and self.opus:
             return self.opus.title
+        if self.type == "MAJOR_TYPE_ARTICLE" and self.article:
+            return self.article.title or None
         return None
 
     @property
     def text(self) -> str | None:
         if self.type == "MAJOR_TYPE_ARCHIVE" and self.archive:
             return self.archive.desc
-        elif self.type == "MAJOR_TYPE_OPUS" and self.opus:
+        elif self.type == "MAJOR_TYPE_OPUS" and self.opus and self.opus.summary:
             return self.opus.summary.text
+        elif self.type == "MAJOR_TYPE_ARTICLE" and self.article:
+            return self.article.desc or None
         elif self.desc:
             return self.desc.text
         return None
@@ -98,12 +113,16 @@ class DynamicMajor(Struct):
         elif self.type == "MAJOR_TYPE_DRAW" and self.draw:
             # 九宫格图集：原先这里没有分支，图片被整段丢掉
             return [item.src for item in self.draw.items]
+        elif self.type == "MAJOR_TYPE_ARTICLE" and self.article:
+            return [c for c in self.article.covers if c]
         return []
 
     @property
     def cover_url(self) -> str | None:
         if self.type == "MAJOR_TYPE_ARCHIVE" and self.archive:
             return self.archive.cover
+        if self.type == "MAJOR_TYPE_ARTICLE" and self.article and self.article.covers:
+            return self.article.covers[0]
         return None
 
     @property
@@ -167,8 +186,8 @@ class DynamicModule(Struct):
 class DynamicInfo(Struct):
     id_str: str
     type: str
-    visible: bool
     modules: DynamicModule
+    visible: bool = True
     basic: dict[str, Any] | None = None
     orig: "DynamicInfo | None" = None
 

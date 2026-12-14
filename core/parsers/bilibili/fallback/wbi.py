@@ -26,6 +26,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import time
 from pathlib import Path
@@ -153,6 +154,7 @@ class WbiKeyProvider:
         self._key: str = ""
         self._expires_at: float = 0.0
         self._fail_until: float = 0.0
+        self._lock = asyncio.Lock()
 
     def peek(self) -> Optional[str]:
         """同步读缓存，不发请求。给测试和排障用。"""
@@ -173,17 +175,30 @@ class WbiKeyProvider:
         if self._fail_until and now < self._fail_until:
             return None  # 负缓存命中
 
-        try:
-            key = await self._fetch(headers or {})
-        except Exception:
-            # 拿不到就算了 —— 调用方会走无签名请求。
-            self._fail_until = time.monotonic() + self._fail_ttl
-            return None
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._lock = lock
 
-        self._key = key
-        self._expires_at = time.monotonic() + self._key_ttl
-        self._fail_until = 0.0
-        return key
+        async with lock:
+            now = time.monotonic()
+            hit = self._cached(now)
+            if hit is not None:
+                return hit
+            if self._fail_until and now < self._fail_until:
+                return None
+
+            try:
+                key = await self._fetch(headers or {})
+            except Exception:
+                # 拿不到就算了 —— 调用方会走无签名请求。
+                self._fail_until = time.monotonic() + self._fail_ttl
+                return None
+
+            self._key = key
+            self._expires_at = time.monotonic() + self._key_ttl
+            self._fail_until = 0.0
+            return key
 
     async def _fetch(self, headers: Dict[str, str]) -> str:
         request_headers = dict(headers)

@@ -25,12 +25,17 @@
 from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+from urllib.parse import urlparse
 
 from ..access import STATUS_FULL, analyze_play_access
 
 __all__ = [
     "PLAYURL_API",
     "CODEC_ORDER",
+    "PCDN_DOMAINS",
+    "is_pcdn_url",
+    "order_cdn_urls",
+    "single_file_size_bytes",
     "codec_rank",
     "pick_streams",
     "pick_single_file",
@@ -58,6 +63,37 @@ _CODEC_BY_PREFIX = (("avc1", "avc"), ("hev1", "hev"), ("hvc1", "hev"), ("av01", 
 #: 一路流：主地址 + 备用地址列表
 StreamPair = Tuple[str, List[str]]
 
+PCDN_DOMAINS: Tuple[str, ...] = (
+    "mcdn.bilivideo.com",
+    "mcdn.bilivideo.cn",
+    "szbdyd.com",
+    "mountaintoys.cn",
+    "nexusedgeio.com",
+    "ahdohpiechei.com",
+)
+
+
+def is_pcdn_url(url: str) -> bool:
+    """判断流地址是否属于 PCDN / MCDN 节点（通常探测失败或不稳定，应靠后排序）。"""
+    host = (urlparse(str(url or "")).hostname or "").lower()
+    if not host:
+        return False
+    return any(host == domain or host.endswith(f".{domain}") for domain in PCDN_DOMAINS) or ".mcdn." in host
+
+
+def order_cdn_urls(urls: Sequence[str]) -> List[str]:
+    """按去重保序的方式将官方 CDN 排在前面，PCDN / MCDN 节点排到末尾兜底。"""
+    unique: List[str] = []
+    seen = set()
+    for raw in urls:
+        u = str(raw or "").strip()
+        if u and u not in seen:
+            seen.add(u)
+            unique.append(u)
+    direct = [u for u in unique if not is_pcdn_url(u)]
+    pcdn = [u for u in unique if is_pcdn_url(u)]
+    return direct + pcdn
+
 
 def codec_rank(stream: Dict[str, Any], order: Sequence[str]) -> int:
     """给一条流算编码名次，数字越小越优先；认不出时给最低优先级。"""
@@ -78,12 +114,12 @@ def codec_rank(stream: Dict[str, Any], order: Sequence[str]) -> int:
 
 
 def _urls_of(stream: Dict[str, Any]) -> List[str]:
-    """取一条流的主地址 + 全部备用地址（B站的字段名有 camel/snake 两种）。"""
+    """取一条流的主地址 + 全部备用地址（B站的字段名有 camel/snake 两种），并优先直连官方 CDN。"""
     primary = stream.get("baseUrl") or stream.get("base_url") or ""
     backups = stream.get("backupUrl") or stream.get("backup_url") or []
     if isinstance(backups, str):
         backups = [backups]
-    return [u for u in ([primary] + list(backups)) if u]
+    return order_cdn_urls([primary, *list(backups)])
 
 
 #: B站实际 qn → 展示名。只用于「接口已经给出 qn」的场合，绝不拿配置目标
@@ -266,7 +302,20 @@ def pick_single_file(data: Dict[str, Any]) -> Optional[StreamPair]:
     backups = item.get("backup_url") or item.get("backupUrl") or []
     if isinstance(backups, str):
         backups = [backups]
-    urls = [u for u in ([item["url"]] + list(backups)) if u]
+    urls = order_cdn_urls([item["url"], *list(backups)])
     if not urls:
         return None
     return urls[0], urls[1:]
+
+
+def single_file_size_bytes(data: Dict[str, Any]) -> Optional[int]:
+    """返回单个 durl 项声明的字节大小；缺失或多项分段时返回 None。"""
+    items = _durl_items(data or {})
+    if len(items) != 1 or not isinstance(items[0], dict):
+        return None
+    raw_size = items[0].get("size")
+    try:
+        size = int(raw_size)
+    except (TypeError, ValueError):
+        return None
+    return size if size > 0 else None

@@ -8,12 +8,15 @@ from .common import Upper
 
 class FavItem(Struct):
     title: str
-    cover: str
-    intro: str
-    link: str
+    cover: str = ""
+    intro: str = ""
+    link: str = ""
+    bvid: str = ""
 
     @property
     def url(self) -> str:
+        if self.bvid:
+            return f"https://www.bilibili.com/video/{self.bvid}"
         return self.link.replace("bilibili://video/", "https://bilibili.com/video/av")
 
     @property
@@ -27,12 +30,12 @@ class FavItem(Struct):
 
 class FavInfo(Struct):
     title: str
-    cover: str
     upper: Upper
-    ctime: int
-    mtime: int
-    media_count: int
-    intro: str
+    cover: str = ""
+    ctime: int = 0
+    mtime: int = 0
+    media_count: int = 0
+    intro: str = ""
 
 
 class FavData(Struct):

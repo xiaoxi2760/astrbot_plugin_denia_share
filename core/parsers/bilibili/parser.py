@@ -2,26 +2,37 @@
 # 上游项目：https://github.com/iris1598/astrbot_plugin_rika_share
 # 本仓库对其做过修改；完整归属见项目根目录 README「许可与致谢」。
 
-"""Bilibili 解析器 - 支持视频、动态、直播、专栏、收藏夹"""
+"""Bilibili 解析器（纯自建 httpx 实现，零 bilibili-api-python 依赖）
 
-import re
-import json
+支持视频（BV/av/短链/分P）、动态、图文（opus）、直播、专栏、收藏夹及登录态续期。
+"""
+
+from __future__ import annotations
+
 import asyncio
-from typing import ClassVar
+import json
+import re
+import time
+from typing import Any, ClassVar
 
 import httpx
-
 from astrbot.api import logger
-from bilibili_api import HEADERS, Credential, select_client, request_settings
-from bilibili_api.opus import Opus
-from bilibili_api.video import Video
-from bilibili_api.login_v2 import QrCodeLogin, QrCodeLoginEvents
 from msgspec import ValidationError, convert
 
-from ...base_parser import BaseParser, PlatformEnum, ParseException, IgnoreException, DownloadException, handle
+from ...base_parser import (
+    BaseParser,
+    DownloadException,
+    IgnoreException,
+    ParseException,
+    PlatformEnum,
+    handle,
+)
+from ...cookie_utils import ck2dict
+from ...data import ImageContent, MediaContent, Platform, platform_of
+from ...download import HARD_MAX_MEDIA_BYTES, validate_cached_media
 from ...exception import DownloadTotalTimeout, MediaProcessException
-from ...download import validate_cached_media
-from .live import LIVE_PATTERN, parse_live_room
+from ...media_utils import ffmpeg_available, fmt_duration
+from ...task import PathTask
 from .access import (
     STATUS_BLOCKED,
     STATUS_FULL,
@@ -29,38 +40,109 @@ from .access import (
     expand_bili_short_link,
     video_dedup_identity,
 )
-from ...data import Platform, ImageContent, MediaContent, platform_of
-from ...cookie_utils import ck2dict
-from ...media_utils import ffmpeg_available, fmt_duration
-from ...task import PathTask
+from .auth import (
+    VALIDATE_INTERVAL,
+    check_cookie_nav,
+    format_cookie_header,
+    maybe_refresh_cookie,
+    normalize_bili_cookies,
+)
+from .fallback.buvid import BuvidProvider, merge_cookie_header
+from .fallback.fetch import (
+    BiliApiError,
+    fetch_single_file,
+    fetch_streams,
+    request_bili_json,
+)
+from .fallback.streams import quality_label, single_file_size_bytes, stream_meta
+from .fallback.video import ResolvedPage, VideoInfo, fetch_video_info
+from .fallback.wbi import WbiKeyProvider, sign_params
+from .headers import BILI_HEADERS, BILI_MEDIA_HEADERS, bili_headers
+from .live import LIVE_PATTERN, parse_live_room
 
-try:
-    select_client("curl_cffi")
-    request_settings.set("impersonate", "chrome131")
-except Exception:
-    logger.warning("curl_cffi 未注册/未安装，B站解析器将使用默认 httpx 客户端")
-    select_client("httpx")
+_QUALITY_BY_NAME: dict[str, int] = {
+    "360P": 16,
+    "480P": 32,
+    "720P": 64,
+    "1080P": 80,
+    "1080P+": 112,
+    "4K": 120,
+    "8K": 127,
+}
+_DEFAULT_QN = 80
+_LABEL_TO_QN: dict[str, int] = {
+    "360P": 16,
+    "480P": 32,
+    "720P": 64,
+    "1080P": 80,
+    "1080P+": 112,
+    "1080P60": 116,
+    "4K": 120,
+    "HDR": 125,
+    "杜比": 126,
+    "8K": 127,
+}
+
+ONLINE_TOTAL_API = "https://api.bilibili.com/x/player/online/total"
+AI_CONCLUSION_API = "https://api.bilibili.com/x/web-interface/view/conclusion/get"
+DYNAMIC_DETAIL_API = "https://api.bilibili.com/x/polymer/web-dynamic/v1/detail"
+OPUS_DETAIL_API = "https://api.bilibili.com/x/polymer/web-dynamic/v1/opus/detail"
+ARTICLE_VIEWINFO_API = "https://api.bilibili.com/x/article/viewinfo"
+FAVLIST_API = "https://api.bilibili.com/x/v3/fav/resource/list"
+
+_OPUS_URL_RE = re.compile(r"bilibili\.com/opus/(?P<opus_id>\d+)")
+_DURL_SAFE_BYTES_PER_SECOND = 700_000
+
+
+class _UnusableOpus(ParseException):
+    """接口响应成功，但图文内容缺失或结构无效。"""
+
+
+def _effective_video_limit_bytes(maximum_mb: int) -> int:
+    try:
+        mb = int(maximum_mb or 0)
+    except (TypeError, ValueError):
+        mb = 0
+    configured = mb * 1024 * 1024 if mb > 0 else 0
+    if configured <= 0:
+        return HARD_MAX_MEDIA_BYTES
+    return min(configured, HARD_MAX_MEDIA_BYTES)
+
+
+def _max_single_file_upgrade_bytes(pconfig, size_limit_bytes: int = -1) -> int:
+    """结合体积上限与 durl 限速下载超时预算，计算 DASH 升级单文件 MP4 的安全字节上限。"""
+    limit = (
+        _effective_video_limit_bytes(getattr(pconfig, "VIDEO_SIZE_MAXIMUM_MB", 100))
+        if size_limit_bytes < 0
+        else size_limit_bytes
+    )
+    try:
+        timeout_sec = float(getattr(pconfig, "DOWNLOAD_MEDIA_TIMEOUT_SECONDS", 120) or 120)
+    except (TypeError, ValueError):
+        timeout_sec = 120.0
+    timeout_cap = int(max(10.0, timeout_sec) * _DURL_SAFE_BYTES_PER_SECOND)
+    if limit > 0:
+        return min(limit, timeout_cap)
+    return timeout_cap
+
+
+def _fmt_num(n: int) -> str:
+    return f"{n / 10000:.1f}万" if n >= 10000 else str(n)
 
 
 class BilibiliParser(BaseParser):
     platform: ClassVar[Platform] = platform_of(PlatformEnum.BILIBILI)
 
+    # 清晰度档位 qn → 展示名。**这是「实际取到的档位」的映射**。
+    _BILI_QN_LABELS = {
+        16: "360P", 32: "480P", 64: "720P", 80: "1080P",
+        112: "1080P+", 116: "1080P60", 120: "4K",
+        125: "HDR", 126: "杜比", 127: "8K",
+    }
+
     @staticmethod
     def _codec_order(codecs_enum: type, preference: str) -> list:
-        """按配置项决定 ``detect_best_streams`` 的 codec 优先顺序。
-
-        为什么要这个开关：同一个视频 B站会同时提供多种压缩格式，而它们的
-        兼容性差距极大。AV1 体积最小，但老客户端（尤其电脑版 QQ）硬解不了，
-        发过去就是花屏；H.264 任何客户端都能播，代价是同画质下体积大一些。
-
-        1.2.x 把 AV1 排在第一位，那是为了省流量，无意间把「能下下来」和
-        「放得出来」混成了一件事。这里把顺序交还给用户。
-
-        注意这里只决定**同清晰度下**挑哪个编码，不影响清晰度本身：
-        4K/8K 常常只有 H.265/AV1，配置成 H.264 优先时只是拿不到该档的
-        H.264 版本，``detect_best_streams`` 会按列表顺序退到 H.265/AV1，
-        不会因此下载失败。
-        """
+        """按配置项决定编码优先顺序（兼容测试契约与三档配置映射）。"""
         order = {
             "H.264 优先": ("AVC", "HEV", "AV1"),
             "H.265 优先": ("HEV", "AVC", "AV1"),
@@ -70,10 +152,9 @@ class BilibiliParser(BaseParser):
 
     @staticmethod
     def _is_transient_api_error(error: Exception) -> bool:
-        """判断 B站接口错误是否适合重试。
-
-        -504 是 B站上游服务调用超时，通常是一过性的；网络层超时同样按此处理。
-        """
+        """判断 B站接口错误是否适合重试（-504 超时或网络层瞬时异常）。"""
+        if isinstance(error, httpx.TransportError):
+            return not BaseParser._permanent_network_error(error)
         if isinstance(error, (asyncio.TimeoutError, TimeoutError)):
             return True
 
@@ -112,10 +193,42 @@ class BilibiliParser(BaseParser):
 
     def __init__(self, downloader, bili_ck: str | None = None, config_dir=None):
         super().__init__(downloader)
-        self.headers = HEADERS.copy()
-        self._credential: Credential | None = None
-        self._bili_ck = bili_ck
+        self.headers = BILI_HEADERS.copy()
+        self._bili_ck: str | None = bili_ck
         self._cookies_file = (config_dir / "bilibili_cookies.json") if config_dir else None
+        self._cookie_dict: dict[str, str] | None = None
+        self._validated_at: float = 0.0
+        self._cookie_lock: asyncio.Lock | None = None
+        self._cookie_epoch = 0
+        self._cookie_file_allowed = True
+        self._cookie_retired = False
+        self._key_provider = WbiKeyProvider(lambda: self.new_client())
+        self._buvid_provider = BuvidProvider(lambda: self.new_client())
+
+    def _get_key_provider(self) -> WbiKeyProvider:
+        provider = getattr(self, "_key_provider", None)
+        if provider is None:
+            provider = getattr(self, "_fallback_key_provider", None)
+        if provider is None:
+            provider = WbiKeyProvider(lambda: self.new_client())
+            self._key_provider = provider
+        return provider
+
+    def _get_buvid_provider(self) -> BuvidProvider:
+        provider = getattr(self, "_buvid_provider", None)
+        if provider is None:
+            provider = getattr(self, "_fallback_buvid_provider", None)
+        if provider is None:
+            provider = BuvidProvider(lambda: self.new_client())
+            self._buvid_provider = provider
+        return provider
+
+    @staticmethod
+    def _media_headers() -> dict[str, str]:
+        """媒体下载与探测专用请求头：包含 Referer 与桌面 UA，绝不携带 Cookie。"""
+        return BILI_MEDIA_HEADERS.copy()
+
+    # ---------- 路由匹配 ----------
 
     @handle("b23.tv", r"b23\.tv/[0-9a-zA-Z._?%&+-=/#]+")
     @handle("bili2233", r"bili2233\.cn/[0-9a-zA-Z._?%&+-=/#]+")
@@ -139,28 +252,21 @@ class BilibiliParser(BaseParser):
 
     @classmethod
     def dedup_identity(cls, searched: re.Match[str]) -> str | None:
-        """B站视频的同群去重身份（见 :func:`access.video_dedup_identity`）。
-
-        让「分享卡片里的带参长链」与「后来者直接发的裸 BV」认出是同一个视频。
-        短链（``b23.tv`` / ``bili2233.cn``）在这里认不出（不联网），由
-        :meth:`dedup_expand` 先跳转展开后再取身份。
-        """
         return video_dedup_identity(searched)
 
     async def dedup_expand(self, keyword: str, searched: re.Match[str]):
-        """短链先跳一次展开（见 :func:`access.expand_bili_short_link`）。
-
-        展开结果由 ``main._process_url`` 直接交给 ``parse``，所以这次跳转就是
-        原来 ``_parse_short_link`` 要跳的那次，不会重复跳、也不会多解析一次。
-        """
         return await expand_bili_short_link(self, keyword, searched)
 
     @handle("/dynamic/", r"bilibili\.com/dynamic/(?P<dynamic_id>\d+)")
-    @handle("/opus/", r"bilibili\.com/opus/(?P<dynamic_id>\d+)")
     @handle("t.bili", r"t\.bilibili\.com/(?P<dynamic_id>\d+)")
     async def _parse_dynamic(self, searched: re.Match[str]):
         dynamic_id = int(searched.group("dynamic_id"))
         return await self.parse_dynamic_or_opus(dynamic_id)
+
+    @handle("/opus/", r"bilibili\.com/opus/(?P<dynamic_id>\d+)")
+    async def _parse_opus(self, searched: re.Match[str]):
+        opus_id = int(searched.group("dynamic_id"))
+        return await self.parse_opus_by_id(opus_id)
 
     @handle("live.bili", LIVE_PATTERN)
     async def _parse_live(self, searched: re.Match[str]):
@@ -174,213 +280,755 @@ class BilibiliParser(BaseParser):
 
     @handle("/read/", r"bilibili\.com/read/cv(?P<read_id>\d+)")
     async def _parse_read(self, searched: re.Match[str]):
-        from bilibili_api.article import Article
         read_id = int(searched.group("read_id"))
-        article = Article(read_id)
-        opus = await article.turn_to_opus()
-        return await self._parse_bilibli_api_opus(opus)
+        return await self.parse_article(read_id)
 
-    async def parse_video(self, *, bvid: str | None = None, avid: int | None = None, page_num: int = 1):
-        from .models.video import VideoInfo, AIConclusion
+    # ---------- Cookie 与访客会话 ----------
 
-        credential = None
+    @staticmethod
+    def _normalize_bili_cookies(cookies: dict[str, str]) -> dict[str, str]:
+        """容错规范化 B 站核心 Cookie 键名大小写（如 ``sessdata`` → ``SESSDATA``）。"""
+        return normalize_bili_cookies(cookies)
+
+    def _save_cookie_dict(self, ck_dict: dict[str, str]) -> None:
+        cookies_file = getattr(self, "_cookies_file", None)
+        if cookies_file is None or not ck_dict:
+            return
         try:
-            credential = await self.credential
-            video = Video(bvid=bvid, aid=avid, credential=credential)
-            video_info = convert(
-                await self._call_bili_api_with_retry(video.get_info, operation="视频信息"),
-                VideoInfo,
+            cookies_file.parent.mkdir(parents=True, exist_ok=True)
+            cookies_file.write_text(
+                json.dumps(self._normalize_bili_cookies(ck_dict), ensure_ascii=False),
+                encoding="utf-8",
             )
-        except Exception as error:
-            # SDK 网络/凭据检查失败或上游更改字段时，用同一链接交给轻量解析器。
-            # 已删除、私有或参数错误等业务响应保留原有语义。
-            code = str(getattr(error, "code", ""))
-            if not (self._is_transient_api_error(error) or code in {"-352", "-412", "-509"}
-                    or isinstance(error, (ValidationError, OSError, httpx.TransportError))
-                    or type(error).__name__ == "NetworkException"):
-                raise
-            from .fallback.parser import FallbackBilibiliParser
+        except Exception as e:
+            logger.error(f"保存 Cookie 失败: {e}")
 
-            logger.warning("B站视频资料请求失败，启用备用解析（%s）", type(error).__name__)
-            cookie = self._bili_ck or ""
-            if credential is not None:
-                cookie = "; ".join(f"{name}={value}" for name, value in credential.get_cookies().items() if value)
-            fallback = FallbackBilibiliParser(self.downloader, bili_ck=cookie)
-            return await fallback.parse_video(bvid=bvid or "", avid=avid or 0, page_num=page_num)
-        author = self.create_author(video_info.owner.name, video_info.owner.face)
-        page_info = video_info.extract_info_with_page(page_num)
+    def _load_cookie_dict(self) -> dict[str, str] | None:
+        cookies_file = getattr(self, "_cookies_file", None)
+        if cookies_file is None or not cookies_file.exists():
+            return None
+        try:
+            raw = json.loads(cookies_file.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                normalized = self._normalize_bili_cookies(raw)
+                return normalized or None
+        except Exception as e:
+            logger.error(f"加载已保存的凭证失败: {e}")
+        return None
 
-        from ...config import get_config
-        pconfig = get_config()
+    def _save_cookie_str(self, cookie_str: str) -> None:
+        """将 cookie 字符串持久化保存，供下次启动时自动加载。"""
+        cookies_file = getattr(self, "_cookies_file", None)
+        if cookies_file is None:
+            return
+        try:
+            ck_dict = self._normalize_bili_cookies(ck2dict(cookie_str))
+            self._save_cookie_dict(ck_dict)
+            logger.info("B站 Cookie 已持久化保存")
+        except Exception as e:
+            logger.error(f"保存 Cookie 失败: {e}")
 
-        cid = page_info.cid
-        # AI 总结与在线人数都**不在这里**请求：它们是卡片的附加信息，只在真正
-        # 渲染卡片时通过 result.card_info_loader 惰性加载，见下面的 fetch_* 闭包。
+    def update_cookie(self, cookie_str: str) -> None:
+        """运行时更新 B站 Cookie，立即生效。"""
+        if not cookie_str:
+            return
+        self._cookie_epoch = getattr(self, "_cookie_epoch", 0) + 1
+        self._cookie_file_allowed = False
+        self._bili_ck = cookie_str
+        self._cookie_dict = None
+        self._validated_at = 0.0
+        self._save_cookie_str(cookie_str)
+        logger.info("B站 Cookie 已更新，将在下次请求时重新初始化凭证")
 
-        url = f"https://bilibili.com/{video_info.bvid}"
-        if page_info.index > 0:
-            url += f"?p={page_info.index + 1}"
+    def clear_cookie(self) -> bool:
+        """清除运行时与持久化的 Cookie。"""
+        self._cookie_epoch = getattr(self, "_cookie_epoch", 0) + 1
+        self._cookie_file_allowed = False
+        self._bili_ck = None
+        self._cookie_dict = None
+        self._validated_at = 0.0
+        cookies_file = getattr(self, "_cookies_file", None)
+        if cookies_file is not None:
+            try:
+                cookies_file.unlink(missing_ok=True)
+            except OSError:
+                logger.warning("删除 B站 Cookie 文件失败", exc_info=True)
+                return False
+        logger.info("B站 Cookie 已清除")
+        return True
 
-        # 格式化时长
-        duration_str = fmt_duration(page_info.duration)
+    def retire_cookie(self, successor=None) -> None:
+        """热重建后，旧解析器不能再发布等待中的续期结果。"""
+        if isinstance(successor, BilibiliParser) and not getattr(self, "_cookie_retired", False):
+            successor._bili_ck = self._bili_ck
+            successor._cookie_dict = self._cookie_dict
+            successor._validated_at = self._validated_at
+            successor._cookie_file_allowed = getattr(self, "_cookie_file_allowed", True)
+        self._cookie_retired = True
+        self._cookie_epoch = getattr(self, "_cookie_epoch", 0) + 1
+        self._bili_ck = None
+        self._cookie_dict = None
 
-        # 格式化统计数据
-        s = video_info.stat
-        stats_map = {
-            "👍": s.like, "🪙": s.coin, "⭐": s.favorite,
-            "↩️": s.share, "💬": s.reply, "👀": s.view, "💭": s.danmaku,
+    @property
+    def has_cookie(self) -> bool:
+        return bool(getattr(self, "_bili_ck", None) or getattr(self, "_cookie_dict", None))
+
+    async def _resolve_user_cookie(self) -> str:
+        """获取并按 TTL 校验/续期用户 Cookie（600 秒时间窗缓存，网络异常降级继续）。"""
+        lock = getattr(self, "_cookie_lock", None)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._cookie_lock = lock
+
+        async with lock:
+            while not getattr(self, "_cookie_retired", False):
+                result = await self._resolve_cookie_epoch(getattr(self, "_cookie_epoch", 0))
+                if result is not None:
+                    return result
+            return ""
+
+    async def _resolve_cookie_epoch(self, epoch: int) -> str | None:
+        # None 表示本次响应已经过期；空字符串才表示本代没有已登录 Cookie。
+        def is_current() -> bool:
+            return epoch == getattr(self, "_cookie_epoch", 0)
+
+        now = time.monotonic()
+        cached_dict = getattr(self, "_cookie_dict", None)
+        validated_at = getattr(self, "_validated_at", 0.0)
+        if cached_dict and validated_at > 0 and (now - validated_at) < VALIDATE_INTERVAL:
+            return format_cookie_header(cached_dict)
+
+        raw_ck = getattr(self, "_bili_ck", None)
+        candidates: list[tuple[str, dict[str, str]]] = []
+        if cached_dict:
+            candidates.append(("cached", dict(cached_dict)))
+        elif raw_ck:
+            parsed = self._normalize_bili_cookies(ck2dict(raw_ck))
+            if parsed:
+                candidates.append(("config", parsed))
+        if not cached_dict and getattr(self, "_cookie_file_allowed", True):
+            saved = self._load_cookie_dict()
+            if saved and (not candidates or saved != candidates[0][1]):
+                candidates.append(("file", saved))
+
+        for source, ck_dict in candidates:
+            cookie_header = format_cookie_header(ck_dict)
+            if not cookie_header:
+                continue
+            try:
+                valid = await check_cookie_nav(
+                    lambda: self.new_client(),
+                    cookie_header,
+                    headers=self.headers,
+                )
+            except Exception as exc:
+                if not is_current():
+                    return None
+                logger.warning(f"校验 B站 Cookie ({source}) 暂未完成 ({type(exc).__name__})")
+                self._cookie_dict = ck_dict
+                self._validated_at = now
+                return cookie_header
+
+            if not is_current():
+                return None
+            if not valid:
+                logger.info(f"B站 Cookie ({source}) 已失效")
+                continue
+
+            if source == "config":
+                logger.info("B站配置中的 Cookie 有效, 已持久化保存")
+                self._save_cookie_dict(ck_dict)
+            elif source == "file":
+                logger.info("从持久化文件加载的 B站 Cookie 有效")
+
+            refreshed = await maybe_refresh_cookie(
+                lambda: self.new_client(),
+                ck_dict,
+                headers=self.headers,
+                is_current=is_current,
+            )
+            if not is_current():
+                return None
+            if refreshed:
+                ck_dict = refreshed
+                cookie_header = format_cookie_header(ck_dict)
+                self._bili_ck = cookie_header
+                self._save_cookie_dict(ck_dict)
+                logger.info("哔哩哔哩凭证续期成功")
+
+            self._cookie_dict = ck_dict
+            self._validated_at = time.monotonic()
+            return cookie_header
+
+        self._cookie_dict = None
+        self._validated_at = 0.0
+        return ""
+
+    async def _effective_cookie(self) -> str:
+        """有用户 Cookie 时返回用户 Cookie（不打 spi）；否则申请访客 buvid3/buvid4。"""
+        user_cookie = await self._resolve_user_cookie()
+        if user_cookie:
+            return user_cookie
+        visitor_cookie = await self._get_buvid_provider().get(headers=self.headers)
+        return merge_cookie_header("", visitor_cookie)
+
+    async def _api_headers(self, *, cookie: str | None = None) -> dict[str, str]:
+        effective = cookie if cookie is not None else await self._effective_cookie()
+        return bili_headers(cookie=effective, extra=getattr(self, "headers", None))
+
+    # ---------- 视频解析与下载 ----------
+
+    @staticmethod
+    def _append_access_warning(warnings: list[str] | None, message: str) -> None:
+        if not message or warnings is None:
+            return
+        if message not in warnings:
+            warnings.append(message)
+
+    @classmethod
+    def _qn_label(cls, qn) -> str:
+        try:
+            qn = int(qn)
+        except (TypeError, ValueError):
+            return ""
+        return cls._BILI_QN_LABELS.get(qn, "")
+
+    @staticmethod
+    def _selection(
+        video_url: str,
+        video_backups: list,
+        audio_url: str | None,
+        audio_backups: list,
+        kind: str,
+        quality: str,
+        width: int | None,
+        height: int | None,
+    ) -> dict:
+        return {
+            "video_url": video_url,
+            "video_backups": list(video_backups or []),
+            "audio_url": audio_url,
+            "audio_backups": list(audio_backups or []),
+            "kind": kind,
+            "quality": quality or "",
+            "width": width,
+            "height": height,
         }
 
-        def fmt_num(n: int) -> str:
-            return f"{n / 10000:.1f}万" if n >= 10000 else str(n)
+    async def _fetch_online(self, bvid: str, cid: int | None, *, headers: dict[str, str] | None = None) -> str:
+        if cid is None or not bvid:
+            return ""
+        req_headers = headers if headers is not None else await self._api_headers()
+        payload = await request_bili_json(
+            lambda: self.new_client(),
+            ONLINE_TOTAL_API,
+            params={"bvid": bvid, "cid": cid},
+            headers=req_headers,
+        )
+        data = (payload or {}).get("data") or {}
+        if not isinstance(data, dict):
+            return ""
+        total = int(data.get("total") or 0)
+        count = int(data.get("count") or 0)
+        if total > 0:
+            return f"🏄‍♂️ {total} 人正在观看，{count} 人在网页端观看"
+        return ""
 
-        stats_line = " ".join(f"{k} {fmt_num(v)}" for k, v in stats_map.items() if v > 0)
+    async def _fetch_ai_conclusion(
+        self,
+        bvid: str,
+        cid: int | None,
+        up_mid: int,
+        user_cookie: str,
+    ) -> tuple[str, str]:
+        if not user_cookie:
+            return "", "no_credential"
+        if cid is None or not up_mid or not bvid:
+            return "", "unavailable"
+        req_headers = await self._api_headers(cookie=user_cookie)
+        base_params = {"bvid": bvid, "cid": cid, "up_mid": up_mid}
+        key = await self._get_key_provider().get(req_headers)
+        params = sign_params(base_params, key) if key else base_params
+        payload = await self._call_bili_api_with_retry(
+            lambda: request_bili_json(
+                lambda: self.new_client(),
+                AI_CONCLUSION_API,
+                params=params,
+                headers=req_headers,
+            ),
+            operation="AI总结",
+        )
+        if not isinstance(payload, dict) or payload.get("code") != 0:
+            return "", "unavailable"
+        data = payload.get("data") or {}
+        if not isinstance(data, dict):
+            return "", "unavailable"
+        model_result = data.get("model_result") or {}
+        summary_text = (
+            str(model_result.get("summary") or "").strip()
+            if isinstance(model_result, dict)
+            else ""
+        )
+        if not summary_text:
+            return "", "unavailable"
+        return summary_text, "ok"
 
-        # 在线人数同样惰性获取，主解析阶段不再 await。
+    async def parse_video(self, *, bvid: str | None = None, avid: int | None = None, page_num: int = 1):
+        from ...config import get_config
+
+        user_cookie = await self._resolve_user_cookie()
+        effective_cookie = user_cookie or await self._get_buvid_provider().get(headers=self.headers)
+        api_headers = bili_headers(cookie=effective_cookie, extra=self.headers)
+
+        info: VideoInfo = await self._call_bili_api_with_retry(
+            lambda: fetch_video_info(
+                lambda: self.new_client(),
+                bvid=bvid or "",
+                avid=avid or 0,
+                headers=api_headers,
+                key_provider=self._get_key_provider(),
+            ),
+            operation="视频信息",
+        )
+        if not info.bvid:
+            raise ParseException("无法从接口响应中取得 BV 号")
+
+        page: ResolvedPage | None = info.resolve_page(page_num)
+        if page is None:
+            raise ParseException("接口未返回分P信息")
+
+        pconfig = get_config()
+        cid = page.cid
+        author = self.create_author(info.author_name, info.author_face)
+
+        url = f"https://bilibili.com/{info.bvid}"
+        if page.index > 0:
+            url += f"?p={page.index + 1}"
+
+        duration_str = fmt_duration(page.duration)
+
+        s = info.stat
+        stats_map = {
+            "👍": s.get("like", 0),
+            "🪙": s.get("coin", 0),
+            "⭐": s.get("favorite", 0),
+            "↩️": s.get("share", 0),
+            "💬": s.get("reply", 0),
+            "👀": s.get("view", 0),
+            "💭": s.get("danmaku", 0),
+        }
+        stats_line = " ".join(f"{k} {_fmt_num(v)}" for k, v in stats_map.items() if v > 0)
+
         if cid is None:
             logger.debug("cid 为 None，跳过在线人数获取")
 
-        # 时长限制提示（大小限制在下载时动态检查）
-        limit_warnings = []
-        if page_info.duration > pconfig.VIDEO_DURATION_MAXIMUM:
-            limit_warnings.append(f"⚠️ 视频时长({duration_str})超过限制({fmt_duration(pconfig.VIDEO_DURATION_MAXIMUM)})，不会下载视频")
+        limit_warnings: list[str] = []
+        if page.duration > pconfig.VIDEO_DURATION_MAXIMUM:
+            limit_warnings.append(
+                f"⚠️ 视频时长({duration_str})超过限制({fmt_duration(pconfig.VIDEO_DURATION_MAXIMUM)})，不会下载视频"
+            )
 
         extra = {
             "stats_line": stats_line,
             "duration": duration_str,
-            # 由惰性加载器填充；未加载（纯文本/富媒体输出）时保持空串。
             "online": "",
             "content_type": "视频",
             "limit_warnings": limit_warnings,
         }
 
         async def fetch_online() -> str:
-            if cid is None:
-                return ""
-            online_data = await video.get_online(cid=cid)
-            total = int(online_data.get("total", 0))
-            count = int(online_data.get("count", 0))
-            if total > 0:
-                return f"🏄‍♂️ {total} 人正在观看，{count} 人在网页端观看"
-            return ""
+            return await self._fetch_online(info.bvid, cid, headers=api_headers)
 
         async def fetch_ai() -> tuple[str, str]:
-            # 只抽有效的 model_result.summary 正文。AIConclusion.summary 在
-            # 没有 model_result 时会返回占位错误串，并给正文加「AI总结:」前缀，
-            # 这些都不该画到卡片上。
-            if not credential:
-                return "", "no_credential"
-            if cid is None:
-                return "", "unavailable"
-            ai_result = await self._call_bili_api_with_retry(
-                lambda: video.get_ai_conclusion(cid=cid), operation="AI总结",
-            )
-            ai_conclusion = convert(ai_result, AIConclusion)
-            model_result = getattr(ai_conclusion, "model_result", None)
-            summary_text = (getattr(model_result, "summary", "") or "").strip()
-            if not summary_text:
-                return "", "unavailable"
-            return summary_text, "ok"
+            ck = user_cookie or await self._resolve_user_cookie()
+            return await self._fetch_ai_conclusion(info.bvid, cid, info.owner_mid, ck)
 
         async def download_video():
-            if page_info.duration > pconfig.VIDEO_DURATION_MAXIMUM:
+            if page.duration > pconfig.VIDEO_DURATION_MAXIMUM:
                 raise IgnoreException
-            output_path = pconfig.cache_dir / f"{video_info.bvid}-{page_info.index + 1}.mp4"
+            output_path = pconfig.cache_dir / f"{info.bvid}-{page.index + 1}.mp4"
             if output_path.exists():
                 return validate_cached_media(output_path, pconfig.VIDEO_SIZE_MAXIMUM_MB)
-            # 把缺料通道的 list 直接捕获进来，而不是闭包引用 result ——
-            # 后者要靠「create_task 到 result 赋值之间没有 await」这个时序假设，
-            # 而 extra["limit_warnings"] 在闭包定义之前就已经存在了。
+
             v_url, v_backups, a_url, a_backups = await self.extract_download_urls(
-                video=video, page_index=page_info.index,
-                warnings=limit_warnings, rights=video_info.rights,
-                # 自建取流备用路径的输入。用 video_info.bvid 而不是入参 bvid：
-                # 用户给的是 avid 时入参为空，而 video_info 里一定有。
-                bvid=video_info.bvid, cid=page_info.cid,
+                bvid=info.bvid,
+                page_index=page.index,
+                warnings=limit_warnings,
+                rights=info.rights,
+                cid=cid,
             )
-            if page_info.duration > pconfig.VIDEO_DURATION_MAXIMUM:
+            if page.duration > pconfig.VIDEO_DURATION_MAXIMUM:
                 raise IgnoreException
 
-            url_pairs = [(v_url, a_url)]
-            for i, v_bu in enumerate(v_backups):
-                a_bu = a_backups[i] if i < len(a_backups) else a_url
-                url_pairs.append((v_bu, a_bu))
+            v_all = [v_url, *(v_backups or [])]
+            if a_url is not None:
+                a_all = [a_url, *(a_backups or [])]
+                pairs = [
+                    (v_all[i % len(v_all)], a_all[i % len(a_all)])
+                    for i in range(max(len(v_all), len(a_all)))
+                ]
+            else:
+                pairs = [(v_try, None) for v_try in v_all]
 
+            media_headers = self._media_headers()
             last_error = None
-            for idx, (v_try, a_try) in enumerate(url_pairs):
+            for idx, (v_try, a_try) in enumerate(pairs):
                 try:
                     if idx > 0:
-                        logger.info(f"B站 CDN 重试 ({idx+1}/{len(url_pairs)})")
+                        logger.info(f"B站 CDN 重试 ({idx + 1}/{len(pairs)})")
                     if a_try is not None:
                         return await self.downloader.download_av_and_merge(
-                            v_try, a_try, output_path=output_path, ext_headers=self.headers,
+                            v_try, a_try, output_path=output_path, ext_headers=media_headers,
                         )
-                    else:
-                        # 这是**视频**，必须占媒体池：不传 slots 会落到 _image_slots，
-                        # 双池设计要防的「小图排队等大视频」就在这条路径上原样发生。
-                        return await self.downloader._download_file(
-                            v_try, file_name=output_path.name, ext_headers=self.headers,
-                            slots=self.downloader._media_slots,
-                        )
+                    return await self.downloader._download_file(
+                        v_try,
+                        file_name=output_path.name,
+                        ext_headers=media_headers,
+                        slots=self.downloader._media_slots,
+                    )
                 except (IgnoreException, MediaProcessException, DownloadTotalTimeout):
-                    # 这些错误无需换备用地址，直接打断、不进下一轮重试：
-                    #  - IgnoreException：「体积超限 / 分片超限」是策略跳过，逐个重试只是把
-                    #    同一个大文件重下若干遍，最后还报「已尝试所有CDN」（缺料审计会误判）；
-                    #  - MediaProcessException：本机缺 ffmpeg 之类的环境问题 —— 备用 CDN 不会
-                    #    让本机长出一个 ffmpeg，重试只会把整段视频再下一遍。
                     raise
                 except Exception as e:
                     if idx > 0:
-                        logger.warning(f"B站 CDN 重试 ({idx+1}/{len(url_pairs)}) 失败: {e}")
+                        logger.warning(f"B站 CDN 重试 ({idx + 1}/{len(pairs)}) 失败: {e}")
                     last_error = e
                     continue
 
             raise DownloadException("视频下载失败，已尝试所有CDN") from last_error
 
         video_content = self.create_video(
-            # **传工厂而不是 create_task(...)**：下载要等到真正需要这份视频时
-            # 才开始。只发文本 / 卡片时不下载整段视频是输出模式的前提，
-            # 而这里用 create_task 会在 parse 返回的瞬间就把下载排上。
             PathTask(lambda: download_video()),
-            page_info.cover, page_info.duration,
+            page.cover,
+            page.duration,
         )
-        # 确认下载预览的描述 loader：选流但**不下载**（见 describe_video_streams）。
-        # auto 模式没有任何调用方会 await 它，不会改变默认网络时序。
         video_content.info_loader = lambda: self.describe_video_streams(
-            video=video, page_index=page_info.index, warnings=limit_warnings,
-            rights=video_info.rights, bvid=video_info.bvid, cid=page_info.cid,
+            page_index=page.index,
+            warnings=limit_warnings,
+            rights=info.rights,
+            bvid=info.bvid,
+            cid=cid,
         )
 
         result = self.result(
-            url=url, title=page_info.title, timestamp=page_info.timestamp,
-            text=video_info.desc, author=author, contents=[video_content],
+            url=url,
+            title=page.title,
+            timestamp=page.timestamp,
+            text=info.description,
+            author=author,
+            contents=[video_content],
             extra=extra,
         )
         from ...card_extras import CardInfoLoader
 
-        # 附加信息（在线人数 / AI 总结）的等待上限按配置
-        # BILI_EXTRA_INFO_TIMEOUT_SECONDS（默认 5s）；只影响卡片出图时的
-        # 附加信息，不影响解析与下载本身。读不到配置属性时回退默认。
         result.card_info_loader = CardInfoLoader(
-            result, fetch_online=fetch_online, fetch_ai=fetch_ai,
+            result,
+            fetch_online=fetch_online,
+            fetch_ai=fetch_ai,
             timeout=float(getattr(pconfig, "BILI_EXTRA_INFO_TIMEOUT_SECONDS", 5.0)),
         )
         return result
 
-    async def parse_dynamic_or_opus(self, dynamic_id: int):
-        from bilibili_api.dynamic import Dynamic
+    async def _select_streams(
+        self,
+        *,
+        bvid: str | None = None,
+        avid: int | None = None,
+        page_index: int = 0,
+        warnings: list[str] | None = None,
+        rights: dict | None = None,
+        cid: int | None = None,
+    ) -> dict:
+        """纯 HTTP 选流（DASH + 无 ffmpeg / 匿名 720P 单文件降档与限额守卫），只取地址不下载。"""
+        from ...config import get_config
+
+        pconfig = get_config()
+        raw_quality = str(getattr(pconfig, "BILI_QUALITY", "1080P") or "1080P").strip().upper().replace("＋", "+")
+        target_qn = _QUALITY_BY_NAME.get(raw_quality, _DEFAULT_QN)
+        codec_pref = str(getattr(pconfig, "BILI_CODEC", "H.264 优先") or "H.264 优先")
+        size_limit_bytes = _effective_video_limit_bytes(getattr(pconfig, "VIDEO_SIZE_MAXIMUM_MB", 100))
+
+        user_cookie = await self._resolve_user_cookie()
+        effective_cookie = user_cookie or await self._get_buvid_provider().get(headers=self.headers)
+
+        resolved_bvid = str(bvid or "").strip()
+        resolved_cid = cid
+        resolved_rights = rights
+        if not resolved_bvid or resolved_cid is None:
+            if not resolved_bvid and not avid:
+                raise DownloadException("缺少视频标识，无法获取视频流")
+            info = await self._call_bili_api_with_retry(
+                lambda: fetch_video_info(
+                    lambda: self.new_client(),
+                    bvid=resolved_bvid,
+                    avid=int(avid or 0),
+                    headers=bili_headers(cookie=effective_cookie, extra=self.headers),
+                    key_provider=self._get_key_provider(),
+                ),
+                operation="视频信息",
+            )
+            resolved_bvid = info.bvid
+            if resolved_rights is None:
+                resolved_rights = info.rights
+            resolved_page = info.resolve_page(page_index + 1)
+            if resolved_page is None:
+                raise DownloadException("未找到对应分P信息")
+            resolved_cid = resolved_page.cid
+
+        key_provider = self._get_key_provider()
+        video = audio = None
+        raw: dict[str, Any] = {}
+        stream_error: Exception | None = None
+
+        try:
+            video, audio, raw = await self._call_bili_api_with_retry(
+                lambda: fetch_streams(
+                    lambda: self.new_client(),
+                    resolved_bvid,
+                    int(resolved_cid),
+                    headers=self.headers,
+                    cookie_header=effective_cookie,
+                    codec_preference=codec_pref,
+                    max_qn=target_qn,
+                    key_provider=key_provider,
+                ),
+                operation="视频流地址",
+            )
+        except IgnoreException:
+            raise
+        except Exception as error:
+            stream_error = error
+            access = analyze_play_access(
+                error=error, rights=resolved_rights, has_cookie=bool(user_cookie),
+            )
+            if access["restriction_type"]:
+                self._append_access_warning(warnings, access["message"])
+                unavailable = IgnoreException(access["message"] or "无法获取视频流")
+                unavailable.unavailable = True
+                raise unavailable from error
+
+        access = (
+            analyze_play_access(raw, rights=resolved_rights, has_cookie=bool(user_cookie))
+            if stream_error is None
+            else analyze_play_access(error=stream_error, rights=resolved_rights, has_cookie=bool(user_cookie))
+        )
+        if stream_error is None:
+            self._append_access_warning(warnings, access["message"])
+            if access["status"] == STATUS_BLOCKED and access["restriction_type"]:
+                unavailable = IgnoreException(access["message"] or "无法获取视频流")
+                unavailable.unavailable = True
+                raise unavailable
+
+        dash_meta = stream_meta((raw or {}).get("dash") or {}, video[0]) if video else {}
+        dash_quality = dash_meta.get("quality") or ""
+        dash_qn = _LABEL_TO_QN.get(dash_quality, 0)
+        ffmpeg_missing = audio is not None and not ffmpeg_available()
+        below_target = bool(video) and target_qn > 0 and 0 < dash_qn < target_qn
+        need_single_check = video is None or ffmpeg_missing or below_target
+
+        if need_single_check:
+            try:
+                pair, single_raw = await fetch_single_file(
+                    lambda: self.new_client(),
+                    resolved_bvid,
+                    int(resolved_cid),
+                    headers=self.headers,
+                    cookie_header=effective_cookie,
+                    key_provider=key_provider,
+                )
+            except Exception:
+                pair, single_raw = None, {}
+
+            if pair is not None:
+                single_access = analyze_play_access(
+                    single_raw, rights=resolved_rights, has_cookie=bool(user_cookie),
+                )
+                if single_access["status"] == STATUS_FULL:
+                    served_qn = int((single_raw or {}).get("quality") or 0)
+                    single_size = single_file_size_bytes(single_raw)
+                    upgrading_from_dash = video is not None and not ffmpeg_missing
+
+                    accept_single = True
+                    if upgrading_from_dash:
+                        upgrade_cap = _max_single_file_upgrade_bytes(pconfig, size_limit_bytes)
+                        if dash_qn > 0 and served_qn > 0 and served_qn <= dash_qn:
+                            accept_single = False
+                        elif (
+                            single_size is not None
+                            and upgrade_cap > 0
+                            and single_size > upgrade_cap
+                        ):
+                            logger.info(
+                                f"[bili] 单文件 MP4 ({quality_label(served_qn)}, "
+                                f"{single_size / 1024 / 1024:.1f}MB) 超过升级安全上限 "
+                                f"({upgrade_cap / 1024 / 1024:.1f}MB)，保留 DASH 流"
+                            )
+                            accept_single = False
+
+                    if accept_single:
+                        logger.info(
+                            f"[bili] 使用单文件 MP4 流（actual={quality_label(served_qn) or served_qn}）"
+                        )
+                        return self._selection(
+                            pair[0], pair[1], None, [], "mp4",
+                            quality_label(served_qn), None, None,
+                        )
+
+        if stream_error is not None:
+            self._append_access_warning(warnings, access["message"])
+            unavailable = IgnoreException(access["message"] or "无法获取视频流")
+            unavailable.unavailable = bool(access["restriction_type"])
+            raise unavailable from stream_error
+
+        if access["status"] == STATUS_BLOCKED:
+            unavailable = IgnoreException(access["message"] or "无法获取视频流")
+            unavailable.unavailable = True
+            raise unavailable
+
+        if video is None:
+            raise DownloadException("未找到可下载的视频流")
+
+        if ffmpeg_missing:
+            message = (
+                "本机未安装 ffmpeg，无法合并B站音视频分离流，"
+                "且未取到可用的单文件视频，已跳过下载"
+            )
+            self._append_access_warning(warnings, message)
+            unavailable = IgnoreException(message)
+            unavailable.unavailable = True
+            raise unavailable
+
+        v_url, v_backups = video
+        a_url = audio[0] if audio else None
+        a_backups = audio[1] if audio else []
+        return self._selection(
+            v_url,
+            v_backups,
+            a_url,
+            a_backups,
+            "dash",
+            dash_quality,
+            dash_meta.get("width"),
+            dash_meta.get("height"),
+        )
+
+    async def extract_download_urls(
+        self,
+        *,
+        bvid: str | None = None,
+        avid: int | None = None,
+        page_index: int = 0,
+        warnings: list[str] | None = None,
+        rights: dict | None = None,
+        cid: int | None = None,
+    ):
+        """取视频/音频流地址，返回 ``(v_url, v_backups, a_url, a_backups)``。"""
+        selection = await self._select_streams(
+            bvid=bvid,
+            avid=avid,
+            page_index=page_index,
+            warnings=warnings,
+            rights=rights,
+            cid=cid,
+        )
+        return (
+            selection["video_url"],
+            selection["video_backups"],
+            selection["audio_url"],
+            selection["audio_backups"],
+        )
+
+    async def describe_video_streams(
+        self,
+        *,
+        page_index: int = 0,
+        warnings: list[str] | None = None,
+        rights: dict | None = None,
+        bvid: str | None = None,
+        cid: int | None = None,
+    ) -> dict:
+        """确认下载预览：选流但不下载源媒体，对选中地址及备选镜像做有预算 HEAD 探测。"""
+        from ...media_probe import empty_description, probe_url
+
+        desc = empty_description(1)
+        try:
+            selection = await self._select_streams(
+                page_index=page_index,
+                warnings=warnings,
+                rights=rights,
+                bvid=bvid,
+                cid=cid,
+            )
+        except IgnoreException as exc:
+            if getattr(exc, "unavailable", False):
+                desc["unavailable_reason"] = (
+                    getattr(exc, "message", None) or str(exc) or "无法获取视频流"
+                )
+            return desc
+        except (DownloadException, MediaProcessException):
+            return desc
+
+        desc["quality"] = selection.get("quality") or ""
+        video_url = selection.get("video_url")
+        audio_url = selection.get("audio_url")
+        if not video_url:
+            return desc
+
+        media_headers = self._media_headers()
+
+        async def _probe_any(primary: str, backups: list[str]) -> int | None:
+            for candidate in [primary, *(backups or [])]:
+                if not candidate:
+                    continue
+                res = await probe_url(self.downloader, candidate, headers=media_headers)
+                size = res.get("size_bytes")
+                if size is not None:
+                    return int(size)
+            return None
+
+        v_size = await _probe_any(video_url, selection.get("video_backups") or [])
+        sizes: list[int | None] = [v_size]
+        if audio_url:
+            a_size = await _probe_any(audio_url, selection.get("audio_backups") or [])
+            sizes.append(a_size)
+
+        if all(size is not None for size in sizes):
+            desc["size_bytes"] = int(sum(size for size in sizes if size is not None))
+            desc["estimated"] = bool(audio_url)
+        return desc
+
+    # ---------- 动态 / 图文 / 专栏 / 直播 / 收藏夹 ----------
+
+    async def parse_dynamic_or_opus(self, dynamic_id: int, *, _allow_opus: bool = True):
         from .models.dynamic import DynamicWrapper
 
-        dynamic = Dynamic(dynamic_id, await self.credential)
-        if await dynamic.is_article():
-            return await self._parse_bilibli_api_opus(dynamic.turn_to_opus())
+        headers = await self._api_headers()
+        payload = await self._call_bili_api_with_retry(
+            lambda: request_bili_json(
+                lambda: self.new_client(),
+                DYNAMIC_DETAIL_API,
+                params={"id": str(dynamic_id), "features": "itemOpusStyle,opusBigCover"},
+                headers=headers,
+            ),
+            operation="动态详情",
+        )
+        if not isinstance(payload, dict) or payload.get("code") != 0:
+            msg = (payload or {}).get("message") if isinstance(payload, dict) else "未知错误"
+            raise ParseException(f"获取动态详情失败: {msg}")
+        data = payload.get("data")
+        if not isinstance(data, dict) or not isinstance(data.get("item"), dict):
+            raise ParseException("动态内容为空或不存在")
 
-        dynamic_info = convert(await dynamic.get_info(), DynamicWrapper).item
+        item = data["item"]
+        if _allow_opus and item.get("type") == "DYNAMIC_TYPE_ARTICLE":
+            try:
+                return await self.parse_opus_by_id(dynamic_id, _allow_dynamic_fallback=False)
+            except _UnusableOpus:
+                pass
+
+        dynamic_info = convert(data, DynamicWrapper).item
         return await self._parse_dynamic_info(dynamic_info)
 
     async def _parse_dynamic_info(self, dynamic_info):
-        from .models.dynamic import DynamicInfo
-
         if dynamic_info.is_video():
             if (major := dynamic_info.modules.major) and (archive := major.archive):
                 result = await self.parse_video(bvid=archive.bvid)
@@ -397,772 +1045,189 @@ class BilibiliParser(BaseParser):
             repost = await self._parse_dynamic_info(dynamic_info.orig)
 
         return self.result(
-            title=dynamic_info.title, text=dynamic_info.text,
-            timestamp=dynamic_info.timestamp, author=author,
-            contents=contents, repost=repost, extra={"content_type": "动态"},
+            url=f"https://t.bilibili.com/{dynamic_info.id_str}",
+            title=dynamic_info.title,
+            text=dynamic_info.text,
+            timestamp=dynamic_info.timestamp,
+            author=author,
+            contents=contents,
+            repost=repost,
+            extra={"content_type": "动态"},
         )
 
-    async def parse_opus_by_id(self, opus_id: int):
-        opus = Opus(opus_id, await self.credential)
-        return await self._parse_bilibli_api_opus(opus)
-
-    async def _parse_bilibli_api_opus(self, bili_opus: Opus):
-        from .models.opus import OpusItem
-
-        opus_info = await bili_opus.get_info()
-        if not isinstance(opus_info, dict):
+    async def parse_opus_by_id(self, opus_id: int, *, _allow_dynamic_fallback: bool = True):
+        headers = await self._api_headers()
+        payload = await self._call_bili_api_with_retry(
+            lambda: request_bili_json(
+                lambda: self.new_client(),
+                OPUS_DETAIL_API,
+                params={"id": str(opus_id), "timezone_offset": -480},
+                headers=headers,
+            ),
+            operation="图文动态",
+        )
+        if not isinstance(payload, dict) or payload.get("code") != 0:
+            # 权限、限流、删除等业务失败不应被当成空成功结果。
             raise ParseException("获取图文动态信息失败")
 
-        opus_data = convert(opus_info, OpusItem)
-        author = self.create_author(*opus_data.name_avatar)
+        try:
+            return await self._parse_opus_payload(opus_id, payload.get("data"))
+        except (ValidationError, _UnusableOpus) as exc:
+            if _allow_dynamic_fallback:
+                return await self.parse_dynamic_or_opus(opus_id, _allow_opus=False)
+            raise _UnusableOpus("图文动态内容为空或数据结构异常") from exc
 
-        result = self.result(author=author, title=opus_data.title, timestamp=opus_data.timestamp)
-        for node in opus_data.extract_nodes():
+    async def _parse_opus_payload(self, opus_id: int, data):
+        from .models.dynamic import DynamicWrapper
+        from .models.opus import OpusItem
+
+        item = data.get("item") if isinstance(data, dict) else None
+        if not isinstance(item, dict):
+            raise _UnusableOpus("图文动态内容为空")
+        modules = item.get("modules")
+        if isinstance(modules, dict) and "module_content" not in modules:
+            dynamic_info = convert(data, DynamicWrapper).item
+            if not (
+                dynamic_info.title
+                or dynamic_info.text
+                or dynamic_info.image_urls
+                or dynamic_info.is_video()
+                or dynamic_info.orig
+            ):
+                raise _UnusableOpus("图文动态没有正文或媒体")
+            result = await self._parse_dynamic_info(dynamic_info)
+            result.url = f"https://www.bilibili.com/opus/{opus_id}"
+            if item.get("type") == "DYNAMIC_TYPE_ARTICLE":
+                result.extra["content_type"] = "专栏"
+            return result
+
+        normalized_data = data
+        if isinstance(modules, dict):
+            module_list = [
+                {"module_type": f"MODULE_TYPE_{k[7:].upper()}", k: v}
+                for k, v in modules.items()
+                if isinstance(k, str) and k.startswith("module_") and isinstance(v, dict)
+            ]
+            normalized_data = {**data, "item": {**item, "modules": module_list}}
+
+        opus_data = convert(normalized_data, OpusItem)
+        nodes = list(opus_data.extract_nodes())
+        if not (opus_data.title or nodes):
+            raise _UnusableOpus("图文动态没有正文或媒体")
+        author = self.create_author(*opus_data.name_avatar)
+        is_article = False
+        if opus_data.item.basic and opus_data.item.basic.article_type:
+            try:
+                is_article = int(opus_data.item.basic.article_type) > 0
+            except (TypeError, ValueError):
+                is_article = False
+        result = self.result(
+            url=f"https://www.bilibili.com/opus/{opus_id}",
+            author=author,
+            title=opus_data.title,
+            timestamp=opus_data.timestamp,
+            extra={"content_type": "专栏" if is_article else "动态"},
+        )
+        for node in nodes:
             if isinstance(node, str):
                 result.graphics.append(node)
             else:
                 result.graphics.append(self.create_image(node.url, alt=node.alt))
         return result
 
+    async def parse_article(self, read_id: int):
+        cv_url = f"https://www.bilibili.com/read/cv{read_id}"
+        headers = await self._api_headers()
+        redirect_url = None
+        try:
+            redirect_url = await self.get_redirect_url(cv_url, headers=headers, proxy=self.proxies)
+        except Exception:
+            redirect_url = None
+
+        if redirect_url:
+            matched = _OPUS_URL_RE.search(redirect_url)
+            if matched:
+                return await self.parse_opus_by_id(int(matched.group("opus_id")))
+
+        payload = await self._call_bili_api_with_retry(
+            lambda: request_bili_json(
+                lambda: self.new_client(),
+                ARTICLE_VIEWINFO_API,
+                params={"id": read_id},
+                headers=headers,
+            ),
+            operation="专栏信息",
+        )
+        if not isinstance(payload, dict) or payload.get("code") != 0 or not isinstance(payload.get("data"), dict):
+            msg = (payload or {}).get("message") if isinstance(payload, dict) else "未知错误"
+            raise ParseException(f"获取专栏信息失败: {msg}")
+
+        data = payload["data"]
+        title = str(data.get("title") or "").strip() or f"专栏 cv{read_id}"
+        author_name = str(data.get("author_name") or "").strip() or "未知作者"
+        author = self.create_author(author_name, None)
+
+        image_urls: list[str] = []
+        for candidate in [
+            data.get("banner_url"),
+            *(data.get("image_urls") or []),
+            *(data.get("origin_image_urls") or []),
+        ]:
+            if isinstance(candidate, str) and candidate.strip() and candidate not in image_urls:
+                image_urls.append(candidate.strip())
+
+        contents = self.create_images(image_urls)
+        stats = data.get("stats") or {}
+        stats_parts = []
+        for k, icon in (("like", "👍"), ("coin", "🪙"), ("favorite", "⭐"), ("reply", "💬"), ("view", "👀")):
+            val = int(stats.get(k) or 0) if isinstance(stats, dict) else 0
+            if val > 0:
+                stats_parts.append(f"{icon} {_fmt_num(val)}")
+
+        return self.result(
+            url=cv_url,
+            title=title,
+            author=author,
+            contents=contents,
+            extra={
+                "content_type": "专栏",
+                "stats_line": " ".join(stats_parts),
+            },
+        )
+
     async def parse_live(self, room_id: int):
         return await parse_live_room(self, room_id)
 
     async def parse_favlist(self, fav_id: int):
-        from bilibili_api.favorite_list import get_video_favorite_list_content
         from .models.favlist import FavData
 
-        fav_dict = await get_video_favorite_list_content(fav_id)
-        if fav_dict["medias"] is None:
+        headers = await self._api_headers()
+        payload = await self._call_bili_api_with_retry(
+            lambda: request_bili_json(
+                lambda: self.new_client(),
+                FAVLIST_API,
+                params={"media_id": fav_id, "pn": 1, "ps": 20},
+                headers=headers,
+            ),
+            operation="收藏夹",
+        )
+        if not isinstance(payload, dict) or payload.get("code") != 0:
             raise ParseException("收藏夹内容为空, 或被风控")
+        fav_dict = payload.get("data")
+        if not isinstance(fav_dict, dict) or fav_dict.get("medias") is None:
+            raise ParseException("收藏夹内容为空, 或被风控")
+
         favdata = convert(fav_dict, FavData)
         author = self.create_author(favdata.info.upper.name, favdata.info.upper.face)
         graphics: list[str | ImageContent] = []
         for fav in favdata.medias:
             graphics.append(self.create_image(fav.cover, alt=fav.desc))
             graphics.append(fav.desc)
-        return self.result(title=favdata.title, timestamp=favdata.timestamp,
-                          author=author, graphics=graphics, extra={"content_type": "收藏夹"})
-
-    @staticmethod
-    def _append_access_warning(warnings: list[str] | None, message: str) -> None:
-        """把可访问性结论写进缺料通道（同一条只记一次）。
-
-        ``warnings`` 为 None 时什么都不做 —— ``tools/probe_bili_e2e.py`` 之类的
-        探测脚本只关心 URL，不该被这一步绊住。
-        """
-        if not message or warnings is None:
-            return
-        if message not in warnings:
-            warnings.append(message)
-
-    async def _fallback_stream_urls(
-        self,
-        bvid: str,
-        cid: int,
-        target_quality,
-        *,
-        cookie_header: str = "",
-        warnings: list[str] | None = None,
-        meta_out: dict | None = None,
-    ):
-        """自建取流备用路径。拿不到就返回 ``None``，让调用方按原逻辑走。
-
-        **什么时候才会走到这里**：``bilibili-api-python`` 调不动了 —— 接口返回形状
-        变了、版本不兼容、或者压根装不上。这条路不依赖那个库，只用 httpx 加
-        一次 WBI 签名（见 :mod:`.fallback`）。
-
-        **什么时候不该走**：「没权限」。大会员专享、充电专属这类视频换个客户端
-        去请求也拿不到流，白白多打一次请求还会把日志搅浑，所以调用方要先用
-        ``restriction_type`` 判断。
-
-        :returns: ``(v_url, v_backups, a_url, a_backups)``，取不到返回
-            ``None``。**返回形状保持不变**；实际选中流的
-            ``quality/width/height`` 通过可选的 ``meta_out`` 字典带回，
-            供描述与选流分支保留**实际档位**（不传就完全走旧行为）。
-        """
-        from astrbot.api import logger
-
-        from .fallback import fetch_streams
-        from .fallback.buvid import BuvidProvider, merge_cookie_header
-        from .fallback.streams import quality_label, stream_meta
-        from .fallback.wbi import WbiKeyProvider
-        from .fallback.fetch import fetch_single_file
-        # get_config 在本文件里一律**方法内 import**（顶层不引，见 parse_video /
-        # extract_download_urls）。这里漏掉过一次：本函数自己的
-        # ``except Exception`` 会把随之而来的 NameError 吞成 ``return None``，
-        # 外部完全看不出异常 —— 整条「主力报错 → 自建接管」路径静默失效。
-        from ...config import get_config
-
-        try:
-            max_qn = int(getattr(target_quality, "value", 0) or 0)
-        except (TypeError, ValueError):
-            max_qn = 0
-
-        effective_cookie = cookie_header
-        if not effective_cookie:
-            buvid_provider = getattr(self, "_fallback_buvid_provider", None)
-            if buvid_provider is None:
-                buvid_provider = BuvidProvider(lambda: self.new_client())
-                self._fallback_buvid_provider = buvid_provider
-            visitor_cookie = await buvid_provider.get(headers=self.headers)
-            effective_cookie = merge_cookie_header(cookie_header, visitor_cookie)
-
-        try:
-            if getattr(self, "_fallback_key_provider", None) is None:
-                self._fallback_key_provider = WbiKeyProvider(lambda: self.new_client())
-            video, audio, _raw = await fetch_streams(
-                lambda: self.new_client(),
-                bvid,
-                cid,
-                headers=self.headers,
-                cookie_header=effective_cookie,
-                codec_preference=get_config().BILI_CODEC,
-                max_qn=max_qn,
-                key_provider=self._fallback_key_provider,
-            )
-        except Exception as error:
-            logger.warning(f"[bili] 自建取流备用路径也失败: {error}")
-            return None
-
-        if not video:
-            return None
-
-        access = analyze_play_access(_raw, has_cookie=bool(cookie_header))
-        self._append_access_warning(warnings, access["message"])
-        if access["status"] == STATUS_BLOCKED:
-            unavailable = IgnoreException(access["message"] or "无法获取视频流")
-            unavailable.unavailable = True
-            raise unavailable
-
-        if audio and not ffmpeg_available():
-            try:
-                pair, raw = await fetch_single_file(
-                    lambda: self.new_client(), bvid, cid,
-                    headers=self.headers, cookie_header=effective_cookie,
-                    key_provider=self._fallback_key_provider,
-                )
-            except Exception:
-                pair, raw = None, {}
-                logger.warning("[bili] 自建单文件取流失败", exc_info=True)
-            if pair:
-                access = analyze_play_access(raw, has_cookie=bool(cookie_header))
-                if access["status"] == STATUS_FULL:
-                    if meta_out is not None:
-                        meta_out.update({
-                            "quality": quality_label(raw.get("quality")),
-                            "width": None,
-                            "height": None,
-                            "bandwidth": None,
-                        })
-                    return pair[0], pair[1], None, []
-            message = "未安装 ffmpeg，无法获取可直接发送的视频，已跳过下载"
-            self._append_access_warning(warnings, message)
-            unavailable = IgnoreException(message)
-            unavailable.unavailable = True
-            raise unavailable
-
-        logger.info(
-            f"[bili] 已切到自建取流备用路径（bilibili-api-python 未生效）: {bvid} p{cid}"
+        return self.result(
+            url=f"https://www.bilibili.com/medialist/detail/ml{fav_id}",
+            title=favdata.title,
+            timestamp=favdata.timestamp,
+            author=author,
+            graphics=graphics,
+            extra={"content_type": "收藏夹"},
         )
-        v_url, v_backups = video
-        if meta_out is not None:
-            meta_out.update(stream_meta((_raw or {}).get("dash") or {}, v_url))
-        if audio:
-            a_url, a_backups = audio
-            return v_url, v_backups, a_url, a_backups
-        return v_url, v_backups, None, []
-
-    # 清晰度档位 qn → 展示名。**这是「实际取到的档位」的映射**：
-    # 描述只认实际流（DASH 的 video_quality / html5 的 data.quality），
-    # 永远不把配置目标 BILI_QUALITY 当成本次实际画质。
-    _BILI_QN_LABELS = {
-        16: "360P", 32: "480P", 64: "720P", 80: "1080P",
-        112: "1080P+", 116: "1080P60", 120: "4K",
-        125: "HDR", 126: "杜比", 127: "8K",
-    }
-
-    @classmethod
-    def _qn_label(cls, qn) -> str:
-        """按 qn 数值映射展示名；认不出返回空串（未知，不编造）。"""
-        try:
-            qn = int(qn)
-        except (TypeError, ValueError):
-            return ""
-        return cls._BILI_QN_LABELS.get(qn, "")
-
-    @classmethod
-    def _stream_quality(cls, stream) -> str:
-        """取 bilibili_api 流对象的**实际**清晰度展示名。
-
-        ``video_quality`` 可能是枚举（``value`` = qn）或带 id 的对象，
-        统一按 qn → label 映射；拿不到再退到 ``name``（``_1080P_PLUS`` →
-        ``1080P+``）。全部失败返回空串。
-        """
-        quality = getattr(stream, "video_quality", None)
-        if quality is None:
-            return ""
-        qn = getattr(quality, "value", None)
-        if qn is None:
-            qn = getattr(quality, "id", None)
-        label = cls._qn_label(qn)
-        if label:
-            return label
-        name = str(getattr(quality, "name", "") or "").strip()
-        if name:
-            cleaned = name.lstrip("_").replace("_PLUS", "+").replace("_", "")
-            if cleaned:
-                return cleaned
-        return ""
-
-    @classmethod
-    def _stream_dimensions(cls, stream) -> tuple[int | None, int | None]:
-        """取流对象的实际宽高；优先 width/height，缺失时看 scale 元组，未知返回 None。"""
-        width = getattr(stream, "width", None)
-        height = getattr(stream, "height", None)
-        scale = getattr(stream, "scale", None)
-        if isinstance(scale, (tuple, list)) and len(scale) >= 2:
-            try:
-                if width is None:
-                    width = int(scale[0])
-                if height is None:
-                    height = int(scale[1])
-            except (TypeError, ValueError, IndexError):
-                pass
-        try:
-            width = int(width) if width is not None else None
-        except (TypeError, ValueError):
-            width = None
-        try:
-            height = int(height) if height is not None else None
-        except (TypeError, ValueError):
-            height = None
-        return width, height
-
-    @staticmethod
-    def _selection(
-        video_url: str,
-        video_backups: list,
-        audio_url: str | None,
-        audio_backups: list,
-        kind: str,
-        quality: str,
-        width: int | None,
-        height: int | None,
-    ) -> dict:
-        """把一次选流结果整理成结构化字典（下载与描述共用同一份选流逻辑）。"""
-        return {
-            "video_url": video_url,
-            "video_backups": list(video_backups or []),
-            "audio_url": audio_url,
-            "audio_backups": list(audio_backups or []),
-            "kind": kind,
-            "quality": quality or "",
-            "width": width,
-            "height": height,
-        }
-
-    async def _select_streams(
-        self,
-        video: "Video | None" = None,
-        *,
-        bvid: str | None = None,
-        avid: int | None = None,
-        page_index: int = 0,
-        warnings: list[str] | None = None,
-        rights: dict | None = None,
-        cid: int | None = None,
-    ) -> dict:
-        """选流（主 / 备用 / html5 降档），**只取地址与元数据，不下载**。
-
-        返回值是结构化字典（见 :meth:`_selection`），供两条消费路径共用：
-
-        - :meth:`extract_download_urls` 拆出四元组给既有下载流程（行为不变）；
-        - :meth:`describe_video_streams` 读 ``quality``/``width``/``height``
-          （**实际档位**，不是 ``BILI_QUALITY`` 配置目标）并做有预算 HEAD。
-
-        异常语义与原 ``extract_download_urls`` 完全一致：受限/无权限抛
-        ``IgnoreException``，选不出流抛 ``DownloadException``。
-        """
-        from bilibili_api.video import (
-            AudioStreamDownloadURL, VideoStreamDownloadURL, FLVStreamDownloadURL,
-            MP4StreamDownloadURL, VideoDownloadURLDataDetecter, VideoQuality, VideoCodecs,
-        )
-        from ...config import get_config
-
-        # 清晰度字符串 → VideoQuality 枚举映射
-        QUALITY_MAP = {
-            "360P": VideoQuality._360P,
-            "480P": VideoQuality._480P,
-            "720P": VideoQuality._720P,
-            "1080P": VideoQuality._1080P,
-            "1080P+": VideoQuality._1080P_PLUS,
-            "4K": VideoQuality._4K,
-            "8K": VideoQuality._8K,
-        }
-
-        # 从配置读取用户设置的清晰度，不区分大小写
-        pconfig = get_config()
-        raw_quality = pconfig.BILI_QUALITY.strip().upper().replace("＋", "+")
-        target_quality = QUALITY_MAP.get(raw_quality, VideoQuality._1080P)
-
-        credential = await self.credential
-        if video is None:
-            video = Video(bvid=bvid, aid=avid, credential=credential)
-
-        try:
-            download_url_data = await self._call_bili_api_with_retry(
-                lambda: video.get_download_url(page_index=page_index),
-                operation="视频流地址",
-            )
-        except IgnoreException:
-            raise
-        except Exception as error:
-            # **受限视频在这里是抛异常**（`ResponseCodeException`，如 code=-10403
-            # 大会员专享）。不接住的话会被 download_video 的 CDN 重试循环当成网络故障，
-            # 逐个备用地址重试一遍，最后报「视频下载失败，已尝试所有CDN」——
-            # 把「没权限」说成「网络问题」，用户不知道该去登录还是该重试。
-            # 这里分析成一句人话原因，再抛 IgnoreException（策略跳过），
-            # 缺料审计就不会再加一条「下载失败」的自相矛盾警告。
-            access = analyze_play_access(
-                error=error, rights=rights, has_cookie=credential is not None,
-            )
-            # **接口层面坏了**（B站改了返回形状 / bilibili_api 版本不兼容）时，
-            # 换自建路径再试一次。**「没权限」不走这条路** —— 换个客户端去请求
-            # 一样拿不到流，只会把日志搅浑。
-            if not access["restriction_type"] and bvid and cid is not None:
-                fallback_meta: dict = {}
-                fb = await self._fallback_stream_urls(
-                    bvid, cid, target_quality, cookie_header=self._bili_ck or "",
-                    warnings=warnings, meta_out=fallback_meta,
-                )
-                if fb:
-                    return self._selection(
-                        fb[0], fb[1], fb[2], fb[3], "fallback",
-                        fallback_meta.get("quality", ""), fallback_meta.get("width"),
-                        fallback_meta.get("height"),
-                    )
-            self._append_access_warning(warnings, access["message"])
-            raise IgnoreException(access["message"] or "无法获取视频流") from error
-
-        access = analyze_play_access(
-            download_url_data, rights=rights, has_cookie=credential is not None,
-        )
-        self._append_access_warning(warnings, access["message"])
-        if access["status"] == STATUS_BLOCKED:
-            # 有响应但拿不到可播放流：同样是「知道原因的跳过」，不是 CDN 故障
-            unavailable = IgnoreException(access["message"] or "无法获取视频流")
-            # 描述侧据此区分「平台明确不可用」与「网络/接口失败只能未知」。
-            unavailable.unavailable = True
-            raise unavailable
-
-        detecter = VideoDownloadURLDataDetecter(download_url_data)
-        streams = detecter.detect_best_streams(
-            video_max_quality=target_quality,
-            codecs=self._codec_order(VideoCodecs, get_config().BILI_CODEC),
-            no_dolby_video=True, no_hdr=True,
-        )
-
-        # 筛选视频流和音频流
-        video_stream = next(
-            (s for s in streams if isinstance(s, (VideoStreamDownloadURL, FLVStreamDownloadURL, MP4StreamDownloadURL))),
-            None,
-        )
-        audio_stream = next(
-            (s for s in streams if isinstance(s, AudioStreamDownloadURL)), None,
-        )
-
-        # DASH 拿不到流、或拿到的流低于目标清晰度时（典型：未登录），
-        # 回退 html5 单文件 MP4。
-        # 实测（2026-09-17，匿名）：DASH 只给到 480P，html5 durl 却是 720P——
-        # 同一个 5 分钟视频 35.3MB，而 DASH 360P 只有 11.2MB。
-        #
-        # **还有第三种触发条件：本机没有 ffmpeg**。DASH 是音视频分离流，必须
-        # 合并才能播放；缺 ffmpeg 时硬着头皮下载，等于把整段视频（往往上百 MB）
-        # 下完再发现合并不了。所以在这一刻就要改拿单文件。
-        need_merge = audio_stream is not None
-        ffmpeg_missing = need_merge and not ffmpeg_available()
-        need_mp4_fallback = (
-            video_stream is None
-            or self._below_target(video_stream, target_quality)
-            or ffmpeg_missing
-        )
-        if need_mp4_fallback:
-            dash_qid = getattr(getattr(video_stream, "video_quality", None), "value", None)
-            # 缺 ffmpeg 时**故意不传 better_than**：宁可降画质也要给一个带声音的
-            # 完整文件。按档位比较会让「目标 4K、DASH 给 1080P、html5 只给 720P」
-            # 直接放弃回退，然后仍然因为没有 ffmpeg 而失败 —— 白绕一圈。
-            mp4_url, mp4_backups = await self._try_html5_mp4(
-                video, page_index, target_quality,
-                better_than=None if ffmpeg_missing else dash_qid,
-            )
-            if mp4_url:
-                # html5 durl 是音视频合并好的单文件，没有独立音轨；
-                # 实际档位由 _try_html5_mp4 记录的 served qn 决定（不是配置目标）
-                served_qn = getattr(self, "_last_html5_served_qn", None)
-                return self._selection(
-                    mp4_url, mp4_backups, None, [], "mp4",
-                    self._qn_label(served_qn), None, None,
-                )
-
-        if video_stream is None:
-            # 主路径调用成功但没解析出视频流：同样是 bilibili_api 侧失灵的表现，
-            # 交给自建路径再试一次。
-            if bvid and cid is not None:
-                fallback_meta = {}
-                fb = await self._fallback_stream_urls(
-                    bvid, cid, target_quality, cookie_header=self._bili_ck or "",
-                    warnings=warnings, meta_out=fallback_meta,
-                )
-                if fb:
-                    return self._selection(
-                        fb[0], fb[1], fb[2], fb[3], "fallback",
-                        fallback_meta.get("quality", ""), fallback_meta.get("width"),
-                        fallback_meta.get("height"),
-                    )
-            raise DownloadException("未找到可下载的视频流")
-
-        if ffmpeg_missing:
-            # 到这里说明「必须合并」且「合并不了」，且单文件回退也没拿到。
-            # 在**开始下载之前**就停掉：继续走就是下完再失败。
-            # 抛 IgnoreException（按策略跳过）而不是 DownloadException，缺料审计
-            # 不会把它算成下载失败；同时把原因写进既有提示通道，用户在已选的
-            # 文本 / 卡片里能看到一句人话。
-            message = (
-                "本机未安装 ffmpeg，无法合并B站音视频分离流，"
-                "且未取到可用的单文件视频，已跳过下载"
-            )
-            self._append_access_warning(warnings, message)
-            unavailable = IgnoreException(message)
-            unavailable.unavailable = True
-            raise unavailable
-
-        v_backups = video_stream.backup_url if isinstance(video_stream, VideoStreamDownloadURL) else []
-        a_backups = audio_stream.backup_url if audio_stream and isinstance(audio_stream, AudioStreamDownloadURL) else []
-        actual_quality = self._stream_quality(video_stream)
-        width, height = self._stream_dimensions(video_stream)
-
-        if audio_stream is None:
-            return self._selection(
-                video_stream.url, v_backups, None, [], "dash",
-                actual_quality, width, height,
-            )
-
-        return self._selection(
-            video_stream.url, v_backups, audio_stream.url, a_backups, "dash",
-            actual_quality, width, height,
-        )
-
-    async def extract_download_urls(self, video: "Video | None" = None, *, bvid: str | None = None,
-                                     avid: int | None = None, page_index: int = 0,
-                                     warnings: list[str] | None = None,
-                                     rights: dict | None = None,
-                                     cid: int | None = None):
-        """取视频/音频流地址（保持原有签名、返回形状与异常语义）。
-
-        ``bvid`` + ``cid`` 是**自建取流备用路径**的输入。缺了它们，备用路径不可用
-        （见 :meth:`_fallback_stream_urls`）——主力路径不受影响。
-
-        选流逻辑收口在 :meth:`_select_streams`（主 / 备用 / html5 降档共用），
-        这里只拆出下载侧需要的四元组 ``(v_url, v_backups, a_url, a_backups)``。
-        """
-        selection = await self._select_streams(
-            video=video, bvid=bvid, avid=avid, page_index=page_index,
-            warnings=warnings, rights=rights, cid=cid,
-        )
-        return (
-            selection["video_url"], selection["video_backups"],
-            selection["audio_url"], selection["audio_backups"],
-        )
-
-    async def describe_video_streams(
-        self,
-        video: "Video | None" = None,
-        *,
-        page_index: int = 0,
-        warnings: list[str] | None = None,
-        rights: dict | None = None,
-        bvid: str | None = None,
-        cid: int | None = None,
-    ) -> dict:
-        """确认下载预览：选流但**不下载源媒体**，返回媒体描述字典。
-
-        复用 :meth:`_select_streams`（与实际下载同一份选流逻辑），再对选中
-        URL 做有预算的 HEAD（:func:`core.media_probe.probe_url`）：
-
-        - 单文件（html5 / 无独立音轨）：Content-Length 即精确大小，``estimated=False``；
-        - DASH 音视频分轨：两路长度都已知才给合计，合并后的最终体积算
-          **估算**（``estimated=True``）；任一未知则 ``size_bytes=None``；
-        - 平台明确不可下载（受限 / 缺 ffmpeg）：返回 ``unavailable_reason``，
-          网络 / HEAD 失败保持未知（不武断认定无权限）。
-
-        本方法由 ``VideoContent.info_loader`` 惰性调用；auto 模式无人调用，
-        不会改变默认网络时序。描述字典**不包含 URL / 凭据**。
-        """
-        from ...media_probe import empty_description, probe_url
-
-        desc = empty_description(1)
-        try:
-            selection = await self._select_streams(
-                video=video, page_index=page_index, warnings=warnings,
-                rights=rights, bvid=bvid, cid=cid,
-            )
-        except IgnoreException as exc:
-            # 只有显式标记为「平台明确不可下载」的异常才写 unavailable_reason；
-            # 网络/接口失败（哪怕被选流层包成 IgnoreException）只能未知。
-            if getattr(exc, "unavailable", False):
-                desc["unavailable_reason"] = (
-                    getattr(exc, "message", None) or str(exc) or "无法获取视频流"
-                )
-            return desc
-        except (DownloadException, MediaProcessException):
-            # 选不出流：视为未知，不武断认定无权限
-            return desc
-
-        desc["quality"] = selection.get("quality") or ""
-        video_url = selection.get("video_url")
-        audio_url = selection.get("audio_url")
-        if not video_url:
-            return desc
-
-        sizes: list[int | None] = []
-        v_probe = await probe_url(self.downloader, video_url, headers=self.headers)
-        sizes.append(v_probe.get("size_bytes"))
-        if audio_url:
-            a_probe = await probe_url(self.downloader, audio_url, headers=self.headers)
-            sizes.append(a_probe.get("size_bytes"))
-        if all(size is not None for size in sizes):
-            desc["size_bytes"] = int(sum(size for size in sizes if size is not None))
-            desc["estimated"] = bool(audio_url)
-        return desc
-
-    # 清晰度档位 → 期望高度（用于判断 DASH 实际给到的是否够用）
-    _QUALITY_HEIGHT = {
-        "360P": 360, "480P": 480, "720P": 720,
-        "1080P": 1080, "1080P+": 1080, "4K": 2160, "8K": 4320,
-    }
-
-    def _below_target(self, video_stream, target_quality) -> bool:
-        """DASH 实际流高度是否明显低于目标档位。"""
-        try:
-            height = int(getattr(video_stream, "scale", (0, 0))[1] or 0)
-        except (TypeError, ValueError, IndexError):
-            height = 0
-        if not height:
-            return False
-        target_height = self._QUALITY_HEIGHT.get(
-            str(getattr(target_quality, "name", "")).replace("_PLUS", "").replace("_", "").upper(),
-            self._QUALITY_HEIGHT.get(str(target_quality).upper()),
-        )
-        if not target_height:
-            return False
-        return height < target_height
-
-    async def _try_html5_mp4(self, video, page_index: int, target_quality, better_than: int | None = None):
-        """尝试 html5 接口拿音视频合并的单文件 MP4，返回 (url, backups)。
-
-        ``better_than`` 为 DASH 已拿到的清晰度 id；若 html5 档位不高于它则放弃，
-        避免「目标设 4K、DASH 给了 1080P、html5 只给 720P」时反而被降级。
-
-        **只接受 ``durl`` 恰好一项的情况**：多项 durl 是同一视频的**顺序分段**
-        （对照本平台 ``access.py`` 用 ``durl[].length`` 求和来识别试看片段），
-        不是同一文件的 CDN 备用地址。把第 2 段当备用地址，换 CDN 时就会拿到
-        视频中段 —— 表现为「发出去的只有中间一截且可能无声」。真正的备用地址
-        是**该项自带的** ``backup_url``。
-        """
-        from astrbot.api import logger
-
-        try:
-            data = await video.get_download_url(page_index=page_index, html5=True)
-        except Exception as e:
-            logger.debug(f"[bili] html5 MP4 回退不可用: {e}")
-            return None, []
-
-        served = data.get("quality")
-        # 记下 html5 实际提供的档位（qn），供描述侧展示「实际取到的画质」——
-        # 它可能因未登录 / 无 ffmpeg 而低于配置目标 BILI_QUALITY。
-        self._last_html5_served_qn = served
-        if better_than is not None and isinstance(served, int) and served <= better_than:
-            logger.debug(
-                f"[bili] html5 档位 {served} 不高于 DASH 的 {better_than}，放弃回退"
-            )
-            return None, []
-
-        durl = list(data.get("durl") or [])
-        # **按原始长度判定**。先滤掉「没有 url 的条目」再数，等于把分段流
-        # 悄悄洗成单文件：`[{"url": 第1段}, {}]` 这种畸形第二段被丢掉后，
-        # 第 1 段就被当成完整视频发出去 —— 用户收到一段没有声音的残片。
-        if len(durl) != 1:
-            logger.debug(f"[bili] html5 返回 {len(durl)} 段 durl，不是单文件，回退不可用")
-            return None, []
-        item = durl[0]
-        if not isinstance(item, dict) or not item.get("url"):
-            return None, []
-
-        # **必须分析 html5 自己这份响应**，不能沿用原始 DASH 的结论：那是在
-        # html5 请求之前算的。html5 很可能给的是试看片段（is_preview=1），
-        # 拿它当「完整文件」发出去，就是把截断内容当正常结果。
-        access = analyze_play_access(payload=data, has_cookie=bool(self._bili_ck))
-        if access.get("status") != STATUS_FULL:
-            logger.debug(
-                f"[bili] html5 返回的不是完整文件"
-                f"（status={access.get('status')}），放弃回退"
-            )
-            return None, []
-
-        backups = item.get("backup_url") or item.get("backupUrl") or []
-        if isinstance(backups, str):
-            backups = [backups]
-        url = item["url"]
-        logger.info(
-            f"[bili] 使用 html5 单文件 MP4 回退（服务端 quality={served}，"
-            f"目标 {getattr(target_quality, 'name', target_quality)}）"
-        )
-        return url, [u for u in backups if u]
-
-    @staticmethod
-    def _normalize_bili_cookies(cookies: dict[str, str]) -> dict[str, str]:
-        """容错规范化 B 站核心 Cookie 键名大小写（如 ``sessdata`` → ``SESSDATA``）。"""
-        canonical = {
-            "sessdata": "SESSDATA",
-            "bili_jct": "bili_jct",
-            "buvid3": "buvid3",
-            "buvid4": "buvid4",
-            "dedeuserid": "DedeUserID",
-            "ac_time_value": "ac_time_value",
-        }
-        normalized: dict[str, str] = {}
-        for key, value in cookies.items():
-            clean_key = canonical.get(str(key).strip().lower(), str(key).strip())
-            if clean_key:
-                normalized[clean_key] = value
-        return normalized
-
-    def _save_credential(self):
-        if self._credential is None or self._cookies_file is None:
-            return
-        self._cookies_file.write_text(json.dumps(self._credential.get_cookies()))
-
-    def _load_credential(self):
-        if self._cookies_file is None or not self._cookies_file.exists():
-            return
-        try:
-            raw = json.loads(self._cookies_file.read_text())
-            if isinstance(raw, dict):
-                self._credential = Credential.from_cookies(self._normalize_bili_cookies(raw))
-        except Exception as e:
-            logger.error(f"加载已保存的凭证失败: {e}")
-
-    def _save_cookie_str(self, cookie_str: str):
-        """将cookie字符串持久化保存，供下次启动时自动加载"""
-        if self._cookies_file is None:
-            return
-        try:
-            ck_dict = self._normalize_bili_cookies(ck2dict(cookie_str))
-            self._cookies_file.parent.mkdir(parents=True, exist_ok=True)
-            self._cookies_file.write_text(json.dumps(ck_dict))
-            logger.info("B站 Cookie 已持久化保存")
-        except Exception as e:
-            logger.error(f"保存 Cookie 失败: {e}")
-
-    async def _init_credential(self):
-        # **配置项优先**（与 main.apply_runtime_config 的取值顺序保持一致）：
-        # BILI_CK 是用户显式填的，持久化文件只是扫码登录的暂存。
-        # 反过来的话，网页上改了 BILI_CK 会被旧登录态压住 —— 接口报成功、实际不生效。
-        if self._bili_ck:
-            credential = Credential.from_cookies(self._normalize_bili_cookies(ck2dict(self._bili_ck)))
-            try:
-                valid = await credential.check_valid()
-            except Exception as exc:
-                logger.warning(f"校验配置中的 B站 Cookie 异常，暂按可用降级继续: {exc}")
-                self._credential = credential
-                return
-            if valid:
-                logger.info("B站配置中的 Cookie 有效, 已持久化保存")
-                self._credential = credential
-                try:
-                    self._save_credential()
-                except Exception as exc:
-                    logger.warning(f"持久化 B站凭证失败: {exc}")
-                self._save_cookie_str(self._bili_ck)
-                return
-            logger.info("B站配置中的 Cookie 已过期")
-
-        # 其次才是扫码登录持久化下来的文件
-        self._load_credential()
-        if self._credential is not None:
-            try:
-                valid = await self._credential.check_valid()
-            except Exception as exc:
-                logger.warning(f"校验持久化 B站 Cookie 异常，暂按可用降级继续: {exc}")
-                return
-            if valid:
-                logger.info("从持久化文件加载的B站 Cookie 有效")
-                return
-            logger.info("持久化文件中的 Cookie 已过期")
-
-    def update_cookie(self, cookie_str: str):
-        """运行时更新B站Cookie，立即生效"""
-        if not cookie_str:
-            return
-        self._bili_ck = cookie_str
-        self._credential = None
-        # 持久化保存，重启后自动生效
-        self._save_cookie_str(cookie_str)
-        logger.info("B站 Cookie 已更新，将在下次请求时重新初始化凭证")
-
-    def clear_cookie(self):
-        """清除运行时与持久化的 Cookie。
-
-        ``update_cookie("")`` 是空值早退的，清不掉内存里的凭据，
-        所以「清除 Cookie」必须走这个方法：连同自己持久化的那份一起删。
-        """
-        self._bili_ck = None
-        self._credential = None
-        if self._cookies_file is not None:
-            try:
-                self._cookies_file.unlink(missing_ok=True)
-            except OSError:
-                logger.warning("删除 B站 Cookie 文件失败", exc_info=True)
-                return False
-        logger.info("B站 Cookie 已清除")
-        return True
-
-    @property
-    async def credential(self) -> Credential | None:
-        if self._credential is None:
-            await self._init_credential()
-            if self._credential is None:
-                return None
-            return self._credential
-
-        # 已过期时尝试重新初始化；网络/接口异常时保留当前凭据降级解析
-        try:
-            valid = await self._credential.check_valid()
-        except Exception as exc:
-            logger.warning(f"哔哩哔哩凭证有效性检查异常，降级继续: {exc}")
-            return self._credential
-
-        if not valid:
-            logger.warning("哔哩哔哩凭证已过期, 尝试重新初始化")
-            self._credential = None
-            await self._init_credential()
-            if self._credential is None:
-                return None
-
-        # 尝试刷新（刷新抖动时打警告并降级继续，避免中断动态/视频/专栏解析）
-        if self._credential:
-            try:
-                need_refresh = await self._credential.check_refresh()
-            except Exception as exc:
-                logger.warning(f"哔哩哔哩凭证刷新检查异常，降级继续: {exc}")
-                return self._credential
-            if need_refresh:
-                logger.info("哔哩哔哩凭证需要刷新")
-                if self._credential.has_ac_time_value() and self._credential.has_bili_jct():
-                    try:
-                        await self._credential.refresh()
-                        self._save_credential()
-                    except Exception as exc:
-                        logger.warning(f"哔哩哔哩凭证刷新失败，沿用现有凭证降级继续: {exc}")
-
-        return self._credential

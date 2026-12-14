@@ -34,6 +34,7 @@ from ....base_parser import (
     handle,
 )
 from ..live import LIVE_PATTERN, parse_live_room
+from ..headers import BILI_HEADERS, BILI_MEDIA_HEADERS, bili_headers, request_cookie_header
 from ..access import (
     STATUS_FULL,
     STATUS_BLOCKED,
@@ -48,7 +49,7 @@ from ....media_utils import ffmpeg_available
 from ....task import PathTask
 from .buvid import BuvidProvider, merge_cookie_header
 from .fetch import fetch_single_file, fetch_streams
-from .streams import quality_label, stream_meta
+from .streams import quality_label, single_file_size_bytes, stream_meta
 from .video import ResolvedPage, VideoInfo, fetch_video_info
 from .wbi import WbiKeyProvider
 
@@ -65,6 +66,36 @@ _QUALITY_BY_NAME: Dict[str, int] = {
     "8K": 127,
 }
 _DEFAULT_QN = 80
+_DURL_SAFE_BYTES_PER_SECOND = 700_000
+
+
+def _max_single_file_upgrade_bytes(pconfig) -> int:
+    """结合体积上限与 durl 限速下载超时预算，计算 DASH 升级单文件 MP4 的安全字节上限。"""
+    try:
+        max_mb = int(getattr(pconfig, "VIDEO_SIZE_MAXIMUM_MB", 100) or 0)
+    except (TypeError, ValueError):
+        max_mb = 100
+    size_limit = max(0, max_mb) * 1024 * 1024
+    try:
+        timeout_sec = float(getattr(pconfig, "DOWNLOAD_MEDIA_TIMEOUT_SECONDS", 120) or 120)
+    except (TypeError, ValueError):
+        timeout_sec = 120.0
+    timeout_cap = int(max(10.0, timeout_sec) * _DURL_SAFE_BYTES_PER_SECOND)
+    if size_limit > 0:
+        return min(size_limit, timeout_cap)
+    return timeout_cap
+_LABEL_TO_QN: Dict[str, int] = {
+    "360P": 16,
+    "480P": 32,
+    "720P": 64,
+    "1080P": 80,
+    "1080P+": 112,
+    "1080P60": 116,
+    "4K": 120,
+    "HDR": 125,
+    "杜比": 126,
+    "8K": 127,
+}
 
 _STAT_ICONS = (
     ("like", "👍"),
@@ -107,10 +138,16 @@ class FallbackBilibiliParser(BaseParser):
 
     def __init__(self, downloader, bili_ck: str = "", config_dir=None):
         super().__init__(downloader)
+        self.headers = BILI_HEADERS.copy()
         self._bili_ck = str(bili_ck or "")
         self._config_dir = config_dir
         self._key_provider = WbiKeyProvider(lambda: self.new_client())
         self._buvid_provider = BuvidProvider(lambda: self.new_client())
+
+    @staticmethod
+    def _media_headers() -> Dict[str, str]:
+        """媒体下载与探测专用请求头（带 Referer 与桌面 UA，不携带 Cookie）。"""
+        return BILI_MEDIA_HEADERS.copy()
 
     # ---- 登录态 ----
     #
@@ -137,28 +174,22 @@ class FallbackBilibiliParser(BaseParser):
 
     def _headers_with_cookie(self) -> Dict[str, str]:
         """带用户 Cookie 的请求头。``view`` / ``nav`` / ``playurl`` 三处共用。"""
-        headers = dict(self.headers)
-        if self._bili_ck:
-            headers["Cookie"] = self._bili_ck
-        return headers
+        return bili_headers(cookie=self._bili_ck, extra=self.headers)
 
     async def _effective_cookie(self) -> str:
         """用户已配置 Cookie 时原样返回；匿名时补充访客 ``buvid3`` / ``buvid4``。"""
-        if self._bili_ck:
-            return self._bili_ck
+        cookie = request_cookie_header(self._bili_ck)
+        if cookie:
+            return cookie
         provider = getattr(self, "_buvid_provider", None)
         if provider is None:
             provider = BuvidProvider(lambda: self.new_client())
             self._buvid_provider = provider
         visitor_cookie = await provider.get(headers=self.headers)
-        return merge_cookie_header(self._bili_ck, visitor_cookie)
+        return merge_cookie_header(request_cookie_header(self._bili_ck), visitor_cookie)
 
     async def _effective_headers(self) -> Dict[str, str]:
-        headers = dict(self.headers)
-        cookie = await self._effective_cookie()
-        if cookie:
-            headers["Cookie"] = cookie
-        return headers
+        return bili_headers(cookie=await self._effective_cookie(), extra=self.headers)
 
     # ---- 与主力一致的 @handle pattern ----
 
@@ -335,6 +366,10 @@ class FallbackBilibiliParser(BaseParser):
             )
             return desc
 
+        media_headers = self._media_headers()
+        meta = stream_meta((raw or {}).get("dash") or {}, video[0])
+        dash_quality = meta.get("quality") or ""
+        dash_qn = _LABEL_TO_QN.get(dash_quality, 0)
         if audio is not None and not ffmpeg_available():
             try:
                 pair, single_raw = await fetch_single_file(
@@ -363,25 +398,72 @@ class FallbackBilibiliParser(BaseParser):
                 )
                 return desc
             desc["quality"] = quality_label((single_raw or {}).get("quality"))
-            probed = await probe_url(
-                self.downloader, pair[0], headers=self.headers,
-            )
-            desc["size_bytes"] = probed.get("size_bytes")
+            for candidate in [pair[0], *pair[1]]:
+                probed = await probe_url(
+                    self.downloader, candidate, headers=media_headers,
+                )
+                if probed.get("size_bytes") is not None:
+                    desc["size_bytes"] = probed.get("size_bytes")
+                    break
             desc["estimated"] = False
             return desc
 
-        meta = stream_meta((raw or {}).get("dash") or {}, video[0])
-        desc["quality"] = meta.get("quality") or ""
+        if target_qn > 0 and 0 < dash_qn < target_qn:
+            try:
+                pair, single_raw = await fetch_single_file(
+                    lambda: self.new_client(),
+                    info.bvid,
+                    page.cid,
+                    headers=self.headers,
+                    cookie_header=cookie_header,
+                    key_provider=self._key_provider,
+                )
+            except Exception:
+                pair, single_raw = None, {}
+            if pair is not None:
+                single_access = analyze_play_access(
+                    payload=single_raw, has_cookie=bool(self._bili_ck)
+                )
+                served_qn = int((single_raw or {}).get("quality") or 0)
+                single_size = single_file_size_bytes(single_raw)
+                upgrade_cap = _max_single_file_upgrade_bytes(get_config())
+                if (
+                    single_access.get("status") == STATUS_FULL
+                    and served_qn > dash_qn
+                    and (upgrade_cap <= 0 or single_size is None or single_size <= upgrade_cap)
+                ):
+                    desc["quality"] = quality_label(served_qn)
+                    for candidate in [pair[0], *pair[1]]:
+                        probed = await probe_url(
+                            self.downloader, candidate, headers=media_headers,
+                        )
+                        if probed.get("size_bytes") is not None:
+                            desc["size_bytes"] = probed.get("size_bytes")
+                            break
+                    desc["estimated"] = False
+                    return desc
+
+        desc["quality"] = dash_quality
         sizes: List[Optional[int]] = []
-        video_probe = await probe_url(
-            self.downloader, video[0], headers=self.headers,
-        )
-        sizes.append(video_probe.get("size_bytes"))
-        if audio:
-            audio_probe = await probe_url(
-                self.downloader, audio[0], headers=self.headers,
+        v_size = None
+        for candidate in [video[0], *video[1]]:
+            video_probe = await probe_url(
+                self.downloader, candidate, headers=media_headers,
             )
-            sizes.append(audio_probe.get("size_bytes"))
+            if video_probe.get("size_bytes") is not None:
+                v_size = video_probe.get("size_bytes")
+                break
+        sizes.append(v_size)
+        if audio:
+            a_size = None
+            for candidate in [audio[0], *audio[1]]:
+                audio_probe = await probe_url(
+                    self.downloader, candidate, headers=media_headers,
+                )
+                if audio_probe.get("size_bytes") is not None:
+                    a_size = audio_probe.get("size_bytes")
+                    break
+            sizes.append(a_size)
         if all(size is not None for size in sizes):
             desc["size_bytes"] = int(sum(size for size in sizes if size is not None))
             desc["estimated"] = bool(audio)
@@ -453,12 +535,57 @@ class FallbackBilibiliParser(BaseParser):
                 info, page, output_path, limit_warnings
             )
 
-        v_url, v_backups = video
-        # 备用 CDN 逐个试：主地址挂了就换下一个
-        url_pairs = [(v_url, audio[0] if audio else None)]
-        for i, backup in enumerate(v_backups):
-            url_pairs.append((backup, audio[1][i] if audio and i < len(audio[1]) else (audio[0] if audio else None)))
+        meta = stream_meta((_raw or {}).get("dash") or {}, video[0])
+        dash_qn = _LABEL_TO_QN.get(meta.get("quality") or "", 0)
+        if target_qn > 0 and 0 < dash_qn < target_qn:
+            try:
+                pair, single_raw = await fetch_single_file(
+                    lambda: self.new_client(),
+                    info.bvid,
+                    page.cid,
+                    headers=self.headers,
+                    cookie_header=cookie_header,
+                    key_provider=self._key_provider,
+                )
+            except Exception:
+                pair, single_raw = None, {}
+            if pair is not None:
+                single_access = analyze_play_access(
+                    payload=single_raw, has_cookie=bool(self._bili_ck)
+                )
+                served_qn = int((single_raw or {}).get("quality") or 0)
+                single_size = single_file_size_bytes(single_raw)
+                upgrade_cap = _max_single_file_upgrade_bytes(pconfig)
+                if (
+                    single_access.get("status") == STATUS_FULL
+                    and served_qn > dash_qn
+                    and (upgrade_cap <= 0 or single_size is None or single_size <= upgrade_cap)
+                ):
+                    media_headers = self._media_headers()
+                    for idx, candidate in enumerate([pair[0], *pair[1]]):
+                        try:
+                            return await self.downloader._download_file(
+                                candidate,
+                                file_name=output_path.name,
+                                ext_headers=media_headers,
+                                slots=self.downloader._media_slots,
+                            )
+                        except (IgnoreException, MediaProcessException, DownloadTotalTimeout):
+                            raise
+                        except Exception:
+                            continue
 
+        v_all = [video[0], *video[1]]
+        if audio:
+            a_all = [audio[0], *audio[1]]
+            url_pairs = [
+                (v_all[i % len(v_all)], a_all[i % len(a_all)])
+                for i in range(max(len(v_all), len(a_all)))
+            ]
+        else:
+            url_pairs = [(v_try, None) for v_try in v_all]
+
+        media_headers = self._media_headers()
         last_error: Optional[Exception] = None
         for idx, (v_try, a_try) in enumerate(url_pairs):
             try:
@@ -468,10 +595,10 @@ class FallbackBilibiliParser(BaseParser):
                     logger.info(f"[bili-fallback] CDN 重试 ({idx + 1}/{len(url_pairs)})")
                 if a_try is not None:
                     return await self.downloader.download_av_and_merge(
-                        v_try, a_try, output_path=output_path, ext_headers=self.headers,
+                        v_try, a_try, output_path=output_path, ext_headers=media_headers,
                     )
                 return await self.downloader._download_file(
-                    v_try, file_name=output_path.name, ext_headers=self.headers,
+                    v_try, file_name=output_path.name, ext_headers=media_headers,
                     slots=self.downloader._media_slots,
                 )
             except (IgnoreException, MediaProcessException, DownloadTotalTimeout):
@@ -539,6 +666,7 @@ class FallbackBilibiliParser(BaseParser):
         # 提示只用「人能看懂」的说法，不把接口原始报错塞进卡片。
         logger.info("[bili-fallback] 缺 ffmpeg，改用单文件 MP4 回退（允许降画质）")
 
+        media_headers = self._media_headers()
         url, backups = pair
         last_error: Optional[Exception] = None
         for idx, candidate in enumerate([url, *backups]):
@@ -550,7 +678,7 @@ class FallbackBilibiliParser(BaseParser):
                 return await self.downloader._download_file(
                     candidate,
                     file_name=output_path.name,
-                    ext_headers=self.headers,
+                    ext_headers=media_headers,
                     slots=self.downloader._media_slots,
                 )
             except (IgnoreException, MediaProcessException, DownloadTotalTimeout):

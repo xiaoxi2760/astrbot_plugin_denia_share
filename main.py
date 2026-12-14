@@ -510,16 +510,14 @@ class DeniaSharePlugin(Star):
         pconfig = get_config()
         disabled = self.disabled_platforms
         if "bilibili" not in disabled:
-            # bilibili_api 缺失时会换上自建替补解析器（B站视频仍可用）；
-            # 连替补都起不来才是 None，此时跳过注册而不是拖垮整个插件。
+            # 自建主解析器导入失败时会换上替补解析器；两者都起不来才跳过注册而不是拖垮整个插件。
             if BilibiliParser is None:
                 from .core.parsers import BILIBILI_FALLBACK_ERROR, BILIBILI_IMPORT_ERROR
 
                 logger.error(
-                    f"[denia_share] B站解析器未启用：bilibili-api-python 导入失败"
+                    f"[denia_share] B站解析器未启用：主解析器导入失败"
                     f"（{BILIBILI_IMPORT_ERROR}），自建替补也不可用"
-                    f"（{BILIBILI_FALLBACK_ERROR}）。其余平台不受影响；"
-                    f"需要 B站请执行 pip install 'bilibili-api-python>=16.0.0'"
+                    f"（{BILIBILI_FALLBACK_ERROR}）。其余平台不受影响"
                 )
             else:
                 from .core.parsers import BILIBILI_IS_FALLBACK
@@ -529,8 +527,8 @@ class DeniaSharePlugin(Star):
                 )
                 if BILIBILI_IS_FALLBACK:
                     logger.warning(
-                        "[denia_share] bilibili-api-python 不可用，B站已切到自建备用解析："
-                        "视频可解析下载，动态 / 直播 / 收藏夹 / 专栏暂不可用"
+                        "[denia_share] B站主解析器不可用，已切到自建备用解析："
+                        "视频可解析下载，动态 / 收藏夹 / 专栏暂不可用"
                     )
         if "douyin" not in disabled:
             self.parsers["douyin"] = DouyinParser(self._downloader_for("douyin"))
@@ -1962,6 +1960,14 @@ class DeniaSharePlugin(Star):
         """
         pconfig = get_global_config()
         summary: dict[str, Any] = {"rebuilt": False}
+        if str(pconfig.BILI_CK or "") != self._bili_ck_applied:
+            # 在任何可能让出事件循环的重建步骤前撤销旧刷新和扫码。
+            bili_login = getattr(self, "_bili_login", None)
+            if bili_login is not None:
+                bili_login.invalidate_pending_cookie()
+            old_bili = self.parsers.get("bilibili")
+            if old_bili is not None and hasattr(old_bili, "retire_cookie"):
+                old_bili.retire_cookie()
 
         self.disabled_platforms = pconfig.DISABLED_PLATFORMS
         self._send_errors = pconfig.SEND_ERROR_MESSAGES
@@ -2028,8 +2034,14 @@ class DeniaSharePlugin(Star):
         self._trim_result_cache()
         self._trim_render_cache()
 
+        old_bili = self.parsers.get("bilibili")
         self.parsers = {}
         self._init_parsers()
+        current_ck = str(pconfig.BILI_CK or "")
+        if old_bili is not None and hasattr(old_bili, "retire_cookie"):
+            # 无关配置项热更新保留现有凭证；替换时绝不把旧状态搬到新实例。
+            successor = self.parsers.get("bilibili") if current_ck == self._bili_ck_applied else None
+            old_bili.retire_cookie(successor)
 
         music_controller = getattr(self, "_music_controller", None)
         if music_controller is not None:
@@ -2043,7 +2055,6 @@ class DeniaSharePlugin(Star):
         #   · 改成「配置项优先」后：配置项非空时，改任何别的配置（代理/外观）都会
         #     把配置项里的 cookie 再应用一次，覆盖掉期间的扫码登录结果
         # 两种都是「用户没动 cookie，cookie 却被改了」。所以按「变化」触发。
-        current_ck = str(pconfig.BILI_CK or "")
         if current_ck != self._bili_ck_applied:
             self._bili_ck_applied = current_ck
             if current_ck:

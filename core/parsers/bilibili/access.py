@@ -253,10 +253,14 @@ def analyze_play_access(
 
         error_code = data.get("error_code")
         top_code = envelope.get("code")
+        v_voucher = str(data.get("v_voucher") or envelope.get("v_voucher") or "").strip()
         if has_stream and is_preview:
             status = STATUS_PREVIEW_ONLY
         elif has_stream:
             status = STATUS_FULL
+        elif v_voucher:
+            status = STATUS_BLOCKED
+            error_text = "触发B站风控验证(v_voucher)"
         elif error_code not in (None, 0) or top_code not in (None, 0) or play_detail:
             status = STATUS_BLOCKED
             if not error_text:

@@ -38,6 +38,7 @@ from astrbot.api.event import MessageChain
 
 from .config import get_config
 from .exception import ParseException
+from .parsers.bilibili.headers import bili_headers
 
 # ========== B站扫码登录 API ==========
 BILI_QR_GENERATE_URL = "https://passport.bilibili.com/x/passport-login/web/qrcode/generate"
@@ -67,6 +68,11 @@ class BiliLoginManager:
 
     def __init__(self, plugin: Any) -> None:
         self._plugin = plugin
+        self._credential_epoch = 0
+
+    def invalidate_pending_cookie(self) -> None:
+        """Explicit replacements supersede validation already in flight."""
+        self._credential_epoch += 1
 
     # ---------- 对外：webui 与聊天命令共用的实现 ----------
 
@@ -178,7 +184,8 @@ class BiliLoginManager:
         }
         self._plugin._bili_login_tasks[task_id] = asyncio.create_task(
             self._poll_qr_login(
-                task_id, qrcode_key, notify_umo=notify_umo, qr_path=qr_path
+                task_id, qrcode_key, notify_umo=notify_umo, qr_path=qr_path,
+                credential_epoch=self._credential_epoch,
             )
         )
 
@@ -208,7 +215,8 @@ class BiliLoginManager:
         清除前先停掉仍在轮询的扫码任务：否则它可能在清除之后才判定成功，
         把刚清掉的 Cookie 又写回内存与文件（「清了又自己回来」）。
         """
-        await self.cancel()
+        # 先同步撤销并清理，不能在等待旧扫码任务退出期间仍让旧凭证生效。
+        self.invalidate_pending_cookie()
         self._plugin._bili_cookie = ""
         # 同步「已生效的配置项值」：下面会把配置项也清空，不清这里的话
         # 下一次热更新会以为配置项「没变」而跳过（其实该走的分支已经走完了）
@@ -233,12 +241,19 @@ class BiliLoginManager:
             cleared = False
             logger.warning("[denia_share] 清除配置里的 B站 Cookie 失败", exc_info=True)
 
-        try:
-            self._plugin._bili_cookie_file.unlink(missing_ok=True)
-            return cleared
-        except OSError:
-            logger.warning("[denia_share] 删除 bili_cookie.json 失败", exc_info=True)
-            return False
+        cookie_files = [self._plugin._bili_cookie_file]
+        config_dir = getattr(self._plugin, "config_dir", None)
+        if config_dir is not None and (parser is None or not hasattr(parser, "retire_cookie")):
+            # 平台停用、或使用备用解析器时仍要清除主解析器的存档。
+            cookie_files.append(config_dir / "bilibili_cookies.json")
+        for cookie_file in cookie_files:
+            try:
+                cookie_file.unlink(missing_ok=True)
+            except OSError:
+                logger.warning("[denia_share] 删除 B站 Cookie 文件失败")
+                cleared = False
+        await self.cancel()
+        return cleared
 
     # ---------- 内部方法 ----------
 
@@ -260,6 +275,7 @@ class BiliLoginManager:
         *,
         notify_umo: str | None = None,
         qr_path: Path | None = None,
+        credential_epoch: int | None = None,
     ):
         """轮询扫码结果，成功后写入并持久化 Cookie。
 
@@ -271,9 +287,14 @@ class BiliLoginManager:
             state = {"state": "waiting", "message": "等待扫码", "username": "", "uid": 0}
             self._plugin._bili_login_states[task_id] = state
 
-        start = time.time()
+        if credential_epoch is None:
+            credential_epoch = self._credential_epoch
+        start = time.monotonic()
         try:
-            while time.time() - start < QR_CODE_EXPIRE_TIME:
+            while time.monotonic() - start < QR_CODE_EXPIRE_TIME:
+                if credential_epoch != self._credential_epoch:
+                    state.update(state="cancelled", message="登录凭据已更改，请重新获取二维码")
+                    break
                 session = self._plugin._bili_http_session
                 if not session or session.closed:
                     # 这里 break 会跳过 while 的 else（只有「时间耗尽」才走 else），
@@ -285,14 +306,27 @@ class BiliLoginManager:
                     async with session.get(
                         BILI_QR_POLL_URL, params={"qrcode_key": qrcode_key},
                         headers=self._headers(), timeout=aiohttp.ClientTimeout(total=15),
+                        allow_redirects=False,
                     ) as resp:
+                        if hasattr(resp, "raise_for_status"):
+                            resp.raise_for_status()
                         poll_data = await resp.json()
                         set_cookie_headers = resp.headers.getall("Set-Cookie", [])
                 except (asyncio.TimeoutError, aiohttp.ClientError):
                     await asyncio.sleep(POLL_INTERVAL)
                     continue
 
-                code = poll_data.get("data", {}).get("code", -1)
+                if credential_epoch != self._credential_epoch:
+                    state.update(state="cancelled", message="登录凭据已更改，请重新获取二维码")
+                    break
+                poll_result = poll_data.get("data") if isinstance(poll_data, dict) else None
+                if not isinstance(poll_result, dict) or type(poll_data.get("code")) is not int or poll_data["code"] != 0:
+                    state.update(state="failed", message="B站未返回有效扫码状态，请重新获取二维码")
+                    break
+                code = poll_result.get("code")
+                if type(code) is not int:
+                    state.update(state="failed", message="B站未返回有效扫码状态，请重新获取二维码")
+                    break
                 if code == QR_CODE_EXPIRED:
                     state["state"] = "expired"
                     state["message"] = "二维码已过期，请重新获取"
@@ -307,7 +341,19 @@ class BiliLoginManager:
                         if "=" in part:
                             k, v = part.split("=", 1)
                             cookie_dict[k.strip()] = v.strip()
-                    if not cookie_dict:
+                    # refresh_token 在扫码业务数据里，通常不会出现在 Set-Cookie。
+                    # 只保存本次返回的值，不从旧账号继承，也不发给普通 HTTP 接口。
+                    for key in list(cookie_dict):
+                        if key.lower() == "ac_time_value":
+                            cookie_dict.pop(key)
+                    refresh_token = poll_result.get("refresh_token")
+                    if (
+                        isinstance(refresh_token, str)
+                        and refresh_token.strip()
+                        and not any(c in refresh_token for c in ";\r\n")
+                    ):
+                        cookie_dict["ac_time_value"] = refresh_token.strip()
+                    if not cookie_dict or not any(k.lower() == "sessdata" and v for k, v in cookie_dict.items()):
                         state["state"] = "failed"
                         state["message"] = "B站未返回 Cookie，请重试"
                         break
@@ -315,6 +361,9 @@ class BiliLoginManager:
                     # 先校验候选值再提交：旧 Cookie 可能还有效，没通过校验的候选值
                     # 绝不能顶掉它。校验只拿候选值发请求，不写 _bili_cookie。
                     result = await self._plugin._bili_check_cookie_valid(cookie_str)
+                    if credential_epoch != self._credential_epoch:
+                        state.update(state="cancelled", message="登录凭据已更改，请重新获取二维码")
+                        break
                     if not result["valid"]:
                         state["state"] = "failed"
                         state["message"] = (
@@ -413,6 +462,7 @@ class BiliLoginManager:
         delayed.append(asyncio.create_task(_delayed_unlink()))
 
     def _apply_cookie_to_parser(self, cookie_str: str) -> None:
+        self.invalidate_pending_cookie()
         parser = self._plugin.parsers.get("bilibili")
         if parser and hasattr(parser, "update_cookie"):
             parser.update_cookie(cookie_str)
@@ -423,12 +473,14 @@ class BiliLoginManager:
         session = self._plugin._bili_http_session
         if not cookie or not session:
             return {"valid": False, "error": "Cookie 为空或会话未初始化"}
-        headers = {**self._headers(), "Cookie": cookie}
+        headers = bili_headers(cookie=cookie, extra=self._headers())
         try:
             async with session.get(
                 "https://api.bilibili.com/x/web-interface/nav",
-                headers=headers, timeout=aiohttp.ClientTimeout(total=15),
+                headers=headers, timeout=aiohttp.ClientTimeout(total=15), allow_redirects=False,
             ) as resp:
+                if hasattr(resp, "raise_for_status"):
+                    resp.raise_for_status()
                 data = await resp.json()
             if data.get("code") == 0 and data.get("data", {}).get("isLogin"):
                 u = data["data"]

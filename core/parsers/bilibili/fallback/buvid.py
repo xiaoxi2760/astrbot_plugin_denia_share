@@ -14,6 +14,8 @@ import asyncio
 import time
 from typing import Dict, Optional
 
+from ..headers import BILI_HEADERS
+
 __all__ = ["SPI_API", "BUVID_TTL", "BuvidProvider", "merge_cookie_header"]
 
 SPI_API = "https://api.bilibili.com/x/frontend/finger/spi"
@@ -55,9 +57,12 @@ class BuvidProvider:
             return cookie
 
     async def _fetch_once(self, *, headers: Optional[Dict[str, str]] = None) -> str:
+        req_headers = dict(headers or {})
+        for key, value in BILI_HEADERS.items():
+            req_headers.setdefault(key, value)
         try:
             async with self._client_factory() as client:
-                response = await client.get(SPI_API, headers=dict(headers or {}))
+                response = await client.get(SPI_API, headers=req_headers)
                 if getattr(response, "status_code", 0) != 200:
                     return ""
                 payload = response.json()

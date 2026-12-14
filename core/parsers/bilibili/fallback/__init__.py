@@ -14,8 +14,29 @@
 """
 
 from .buvid import BUVID_TTL, SPI_API, BuvidProvider, merge_cookie_header
-from .fetch import build_playurl_params, fetch_streams
-from .streams import CODEC_ORDER, PLAYURL_API, StreamPair, codec_rank, pick_streams
+from .fetch import (
+    PLAYURL_FALLBACK_API,
+    BiliApiError,
+    build_playurl_params,
+    fetch_single_file,
+    fetch_streams,
+    fetch_web_playinfo,
+    request_bili_json,
+)
+from .streams import (
+    CODEC_ORDER,
+    PCDN_DOMAINS,
+    PLAYURL_API,
+    StreamPair,
+    codec_rank,
+    is_pcdn_url,
+    order_cdn_urls,
+    pick_single_file,
+    pick_streams,
+    quality_label,
+    single_file_size_bytes,
+    stream_meta,
+)
 from .wbi import (
     NAV_API,
     WBI_KEY_FAIL_TTL,
@@ -34,11 +55,23 @@ __all__ = [
     "merge_cookie_header",
     "build_playurl_params",
     "fetch_streams",
+    "fetch_single_file",
+    "fetch_web_playinfo",
+    "request_bili_json",
+    "PLAYURL_FALLBACK_API",
+    "BiliApiError",
     "CODEC_ORDER",
+    "PCDN_DOMAINS",
     "PLAYURL_API",
     "StreamPair",
     "codec_rank",
+    "is_pcdn_url",
+    "order_cdn_urls",
+    "pick_single_file",
     "pick_streams",
+    "quality_label",
+    "single_file_size_bytes",
+    "stream_meta",
     "NAV_API",
     "WBI_KEY_FAIL_TTL",
     "WBI_KEY_TTL",
