@@ -19,6 +19,7 @@ from .download import StreamDownloader
 # 导入即修一次 NO_PROXY：httpx 0.28 解析不了 ``[::1]`` 这种方括号写法，
 # 而本文件是所有解析器客户端的必经之路。详见 core/http_env.py。
 from . import http_env  # noqa: F401  (import for side effect)
+from .budget import is_ignoring_duration_limit
 from .constants import IOS_HEADER, COMMON_HEADER, ANDROID_HEADER, COMMON_TIMEOUT, PlatformEnum
 from .exception import ParseException, IgnoreException, DownloadException, SilentException
 
@@ -565,7 +566,7 @@ class BaseParser:
             from .config import get_config
             from .media_utils import fmt_duration
             pconfig = get_config()
-            if duration > pconfig.VIDEO_DURATION_MAXIMUM:
+            if not is_ignoring_duration_limit() and duration > pconfig.VIDEO_DURATION_MAXIMUM:
                 from astrbot.api import logger
                 logger.warning(
                     f"视频时长 {fmt_duration(duration)} "
@@ -693,7 +694,7 @@ class BaseParser:
             from .config import get_config
             from .media_utils import fmt_duration
             pconfig = get_config()
-            if duration > pconfig.VIDEO_DURATION_MAXIMUM:
+            if not is_ignoring_duration_limit() and duration > pconfig.VIDEO_DURATION_MAXIMUM:
                 from astrbot.api import logger
                 msg = (
                     f"⚠️ {media_type}时长({fmt_duration(duration)})"
@@ -769,7 +770,7 @@ class BaseParser:
         from .media_utils import fmt_duration
 
         maximum = get_config().VIDEO_DURATION_MAXIMUM
-        if duration and duration > maximum:
+        if not is_ignoring_duration_limit() and duration and duration > maximum:
             from astrbot.api import logger
             logger.warning(
                 f"音频时长 {fmt_duration(duration)} 超过限制 {fmt_duration(maximum)}, 跳过下载"

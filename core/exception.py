@@ -55,6 +55,7 @@ class ShareDownloadLimitExceeded(IgnoreException):
     """单次分享的下载字节预算不足。"""
 
     def __init__(self, limit_bytes: int):
+        self.limit_bytes = limit_bytes
         super().__init__(f"⚠️ 单次分享下载总量达到上限（{_format_mb(limit_bytes)}），部分媒体已跳过")
 
 

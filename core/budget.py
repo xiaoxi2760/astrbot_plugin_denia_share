@@ -23,6 +23,29 @@ class _ShareBudget:
 
 
 _share_budget: ContextVar[_ShareBudget | None] = ContextVar("denia_share_budget", default=None)
+_ignore_size_limit: ContextVar[bool] = ContextVar("denia_ignore_size_limit", default=False)
+_ignore_duration_limit: ContextVar[bool] = ContextVar("denia_ignore_duration_limit", default=False)
+
+
+def is_ignoring_size_limit() -> bool:
+    return _ignore_size_limit.get()
+
+
+def is_ignoring_duration_limit() -> bool:
+    return _ignore_duration_limit.get()
+
+
+@contextmanager
+def override_media_limits(*, ignore_size: bool = False, ignore_duration: bool = False):
+    size_token = _ignore_size_limit.set(bool(ignore_size)) if ignore_size else None
+    duration_token = _ignore_duration_limit.set(bool(ignore_duration)) if ignore_duration else None
+    try:
+        yield
+    finally:
+        if duration_token is not None:
+            _ignore_duration_limit.reset(duration_token)
+        if size_token is not None:
+            _ignore_size_limit.reset(size_token)
 
 
 @contextmanager
@@ -39,12 +62,16 @@ def share_download_budget(maximum_mb: int):
 
 
 def check_share_download_budget(size: int = 1) -> None:
+    if is_ignoring_size_limit():
+        return
     budget = _share_budget.get()
     if budget is not None and size > budget.remaining:
         raise ShareDownloadLimitExceeded(budget.limit)
 
 
 def consume_share_download_bytes(size: int) -> None:
+    if is_ignoring_size_limit():
+        return
     budget = _share_budget.get()
     if budget is not None:
         remaining = budget.remaining

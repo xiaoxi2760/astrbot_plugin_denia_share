@@ -7,6 +7,7 @@ from time import monotonic
 from urllib.parse import parse_qs, urljoin, urlsplit
 
 from ..base_parser import BaseParser, handle
+from ..budget import is_ignoring_duration_limit
 from ..config import get_config
 from ..constants import PlatformEnum
 from ..data import AudioContent, platform_of
@@ -198,7 +199,7 @@ class _MusicMethods:
                     warnings.append(reason)
                 raise IgnoreException(reason)
             duration = source.duration if source.preview else source.duration or song.duration
-            if duration > get_config().VIDEO_DURATION_MAXIMUM:
+            if not is_ignoring_duration_limit() and duration > get_config().VIDEO_DURATION_MAXIMUM:
                 reason = f'音频时长({fmt_duration(duration)})超过限制，跳过下载'
                 if reason not in warnings:
                     warnings.append(reason)

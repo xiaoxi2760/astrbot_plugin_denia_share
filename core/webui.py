@@ -33,17 +33,26 @@ from typing import Any, Callable, Iterable
 
 from astrbot.api import logger
 
-from .budget import share_download_budget
+from .budget import override_media_limits, share_download_budget
 from .card_renderer import LAYOUT_NAMES, ShareCardRenderer
 from .config import config_meta_payload, get_config, get_global_config, verify_schema_alignment
+from .data import AudioContent, ImageContent, MediaContent, VideoContent
+from .download import HARD_MAX_IMAGE_BYTES, HARD_MAX_MEDIA_BYTES
 from .group_config import GROUP_OVERRIDABLE_KEYS
 from .constants import (
     PLATFORM_DISPLAY_NAMES,
     is_custom_platform,
     platform_order,
 )
-from .exception import IgnoreException, ParseException
-from .media_utils import clear_cache_dir, cleanup_cache_dir, is_docker_environment
+from .exception import (
+    DownloadTotalTimeout,
+    IgnoreException,
+    MediaSizeExceeded,
+    ParseException,
+    ShareDownloadLimitExceeded,
+)
+from .media_probe import describe_result
+from .media_utils import clear_cache_dir, cleanup_cache_dir, fmt_duration, is_docker_environment
 from .music.models import MusicError
 from .relay import resolve_callback_base
 from .screenshot import is_probably_screenshotable
@@ -311,6 +320,7 @@ class WebUIApi:
             ("/custom_parsers", self.custom_parsers, ("GET",), "自定义解析器列表"),
             ("/custom_parsers/reload", self.reload_custom_parsers, ("POST",), "重新加载自定义解析器"),
             ("/parse", self.parse_url, ("POST",), "手动解析链接"),
+            ("/parse/media", self.parse_media, ("POST",), "手动解析主动下载源文件"),
             ("/render", self.render_cached, ("POST",), "按指定外观重新渲染卡片"),
             ("/preview/sample", self.sample_preview, ("POST",), "离线示例卡片预览"),
             ("/appearance", self.get_appearance, ("GET",), "读取界面外观偏好"),
@@ -928,6 +938,361 @@ class WebUIApi:
         payload['diagnostic_id'] = diagnostic.id
         return _json_response(payload)
 
+    @staticmethod
+    def _collect_source_media(result: Any) -> list[tuple[MediaContent, Any]]:
+        """收集本次解析真正对应的源媒体（contents / graphics 图片 / repost），不含头像封面。"""
+        items: list[tuple[MediaContent, Any]] = []
+        seen_tasks: set[int] = set()
+        seen_nodes: set[int] = set()
+
+        def walk(node: Any) -> None:
+            if node is None or id(node) in seen_nodes:
+                return
+            seen_nodes.add(id(node))
+            for item in getattr(node, "contents", None) or ():
+                if isinstance(item, MediaContent):
+                    task = item.path_task
+                    if id(task) not in seen_tasks:
+                        seen_tasks.add(id(task))
+                        items.append((item, task))
+            for item in getattr(node, "graphics", None) or ():
+                if isinstance(item, ImageContent):
+                    task = item.path_task
+                    if id(task) not in seen_tasks:
+                        seen_tasks.add(id(task))
+                        items.append((item, task))
+            walk(getattr(node, "repost", None))
+
+        walk(result)
+        return items
+
+    async def parse_media(self):
+        """主动下载手动解析结果对应的源媒体；超过限制时先返回一次确认提示，确认后放行下载。"""
+        try:
+            return await self._parse_media()
+        except Exception:
+            logger.exception("[denia_share] WebUI 主动下载源文件出错")
+            return _error("下载源文件失败，请查看解析诊断或稍后重试", 500)
+
+    async def _reparse_for_media(self, target_url: str, *, ignore_limits: bool):
+        url = str(target_url or "").strip()
+        if not url:
+            return None, _error("解析结果已不可用或已过期，请重新解析一次", 410)
+        if len(url) > MAX_URL_LENGTH:
+            return None, _error("内容过长")
+        plugin = self.plugin
+        name = plugin._match_parser(url)
+        if name is None:
+            return None, _error("没有平台规则能匹配这段内容", 422)
+        parser = plugin.parsers.get(name)
+        if parser is None:
+            return None, _error(f"{PLATFORM_DISPLAY_NAMES.get(name, name)} 平台当前是禁用状态", 409)
+        try:
+            keyword, searched = parser.search_url(url)
+            if ignore_limits:
+                with override_media_limits(ignore_size=True, ignore_duration=True):
+                    result = apply_result_image_limit(await parser.parse(keyword, searched))
+            else:
+                result = apply_result_image_limit(await parser.parse(keyword, searched))
+            return result, None
+        except IgnoreException as exc:
+            return None, _error(f"已忽略：{exc.message}", 422)
+        except ParseException as exc:
+            return None, _error(f"解析失败：{exc.message}", 422)
+        except Exception:
+            logger.exception("[denia_share] WebUI 主动下载源文件重解析出错")
+            return None, _error("重新解析源文件失败，请稍后重试", 500)
+
+    def _ready_on_disk(self, media_items: list[tuple[MediaContent, Any]]) -> bool:
+        cache_dir = self.plugin.cache_dir
+        for _, task in media_items:
+            resolved = getattr(task, "resolved", None)
+            rel = self.plugin._cache_relative_path(cache_dir, resolved)
+            if not rel or not resolved.is_file():
+                return False
+            try:
+                if resolved.stat().st_size <= 0:
+                    return False
+            except OSError:
+                return False
+        return True
+
+    async def _sync_media_history(
+        self,
+        result: Any,
+        media_files: list[str],
+        record: Any,
+        record_dict: dict[str, Any] | None,
+    ) -> tuple[dict[str, Any] | None, Any]:
+        if record is not None and record_dict is not None:
+            merged = list(dict.fromkeys([*record.media_files, *media_files]))
+            detail = self.plugin._history_detail(result)
+            updated = await asyncio.to_thread(
+                self.plugin.history.update,
+                record.id,
+                media_files=merged,
+                detail=detail,
+            )
+            if updated:
+                latest = await asyncio.to_thread(self.plugin.history.get, record.id)
+                if latest is not None:
+                    return latest.to_dict(), None
+            return {**record_dict, "media_files": merged, "detail": detail}, None
+
+        saved = await self.plugin._record_history(result, None, via="webui")
+        if saved is None:
+            return None, _error("创建解析记录失败，请重试", 500)
+        persisted = await asyncio.to_thread(self.plugin.history.get, saved.id)
+        if persisted is None:
+            return None, _error("解析记录未能落盘，无法准备源文件下载", 500)
+        return persisted.to_dict(), None
+
+    @staticmethod
+    def _build_media_error(outcomes: list[Any], *, force: bool):
+        for outcome in outcomes:
+            if isinstance(outcome, MediaSizeExceeded) and force:
+                return _error(
+                    f"源文件超过安全硬上限（{fmt_size_bytes(outcome.limit_bytes)}），无法下载",
+                    422,
+                )
+        for outcome in outcomes:
+            if isinstance(outcome, DownloadTotalTimeout):
+                return _error("源文件下载超时，请适当提高「媒体下载总时限」后重试", 504)
+        for outcome in outcomes:
+            if isinstance(outcome, IgnoreException) and getattr(outcome, "message", ""):
+                return _error(f"源文件未能下载：{outcome.message}", 422)
+        for outcome in outcomes:
+            if isinstance(outcome, ParseException) and getattr(outcome, "message", ""):
+                return _error(f"源文件下载失败：{outcome.message}", 422)
+        return _error("源文件下载失败，请查看解析诊断或稍后重试", 422)
+
+    async def _parse_media(self):
+        body = await get_json_body()
+        if not isinstance(body, dict):
+            return _error("请求格式无效")
+        cache_key = str(body.get("cache_key") or "").strip()
+        record_id = str(body.get("record_id") or "").strip()
+        raw_url = str(body.get("url") or "").strip()
+        force = bool(body.get("force"))
+
+        plugin = self.plugin
+        record = (
+            await asyncio.to_thread(plugin.history.get, record_id)
+            if record_id
+            else None
+        )
+        record_dict = record.to_dict() if record is not None else None
+        result = plugin._get_cached_result(cache_key) if cache_key else None
+        target_url = raw_url or (record.url if record is not None else "")
+
+        pconfig = get_config()
+        duration_max = int(getattr(pconfig, "VIDEO_DURATION_MAXIMUM", 0) or 0)
+
+        # 已记录全量文件且无需突破限制时直接导出，不重新请求远端。
+        if result is None and record_dict is not None and not force:
+            existing_paths, missing_count = await asyncio.to_thread(
+                source_files, plugin.cache_dir, record_dict,
+            )
+            rec_detail = record_dict.get("detail") if isinstance(record_dict.get("detail"), dict) else {}
+            expected_count = sum(
+                int(rec_detail.get(key) or 0)
+                for key in ("image_count", "video_count", "audio_count")
+            )
+            if existing_paths and not missing_count and len(existing_paths) >= expected_count:
+                info = await asyncio.to_thread(download_info, plugin.cache_dir, record_dict)
+                total_bytes = sum(p.stat().st_size for p in existing_paths)
+                return _json_response({
+                    "status": "ready",
+                    "record_id": record_dict["id"],
+                    "total_bytes": total_bytes,
+                    "warning": "",
+                    **info,
+                })
+
+        if result is None:
+            result, err_resp = await self._reparse_for_media(target_url, ignore_limits=force)
+            if err_resp is not None:
+                return err_resp
+        elif force and target_url:
+            existing_media = self._collect_source_media(result)
+            needs_reparse = any(
+                getattr(task, "started", False) and getattr(task, "resolved", None) is None
+                for _, task in existing_media
+            ) or (
+                duration_max > 0
+                and any(
+                    isinstance(item, (VideoContent, AudioContent))
+                    and item.duration
+                    and item.duration > duration_max
+                    for item, _ in existing_media
+                )
+            )
+            if needs_reparse:
+                fresh, err_resp = await self._reparse_for_media(target_url, ignore_limits=True)
+                if err_resp is not None:
+                    return err_resp
+                result = fresh
+
+        media_items = self._collect_source_media(result)
+        if not media_items:
+            return _error("当前解析结果没有可下载的源文件", 422)
+
+        all_images = all(isinstance(item, ImageContent) for item, _ in media_items)
+        hard_cap = HARD_MAX_IMAGE_BYTES if all_images else HARD_MAX_MEDIA_BYTES
+
+        if self._ready_on_disk(media_items):
+            media_files = plugin._history_media_files(result, plugin.cache_dir)
+            synced, err_resp = await self._sync_media_history(result, media_files, record, record_dict)
+            if err_resp is not None:
+                return err_resp
+            try:
+                paths, _ = await asyncio.to_thread(source_files, plugin.cache_dir, synced)
+                info = await asyncio.to_thread(download_info, plugin.cache_dir, synced)
+            except SourceFilesUnavailable as exc:
+                return _error(str(exc), 404)
+            total_bytes = sum(p.stat().st_size for p in paths)
+            return _json_response({
+                "status": "ready",
+                "record_id": synced["id"],
+                "total_bytes": total_bytes,
+                "warning": "",
+                **info,
+            })
+
+        max_mb = int(getattr(pconfig, "VIDEO_SIZE_MAXIMUM_MB", 100) or 0)
+        file_limit_bytes = min(max_mb * 1024 * 1024, hard_cap) if max_mb > 0 else hard_cap
+        share_mb = int(getattr(pconfig, "SHARE_DOWNLOAD_MAXIMUM_MB", 0) or 0)
+        share_limit_bytes = (share_mb * 1024 * 1024) if share_mb > 0 else 0
+
+        if not force:
+            desc = await describe_result(result)
+            unavailable = desc.get("unavailable_reason") or ""
+            if unavailable:
+                return _error(f"源文件不可下载：{unavailable}", 422)
+            size_bytes = desc.get("size_bytes")
+            limit_reasons: list[str] = []
+            over_size = False
+            prompt_limit_bytes: int | None = None
+            approx = "约 " if desc.get("estimated") else ""
+            if isinstance(size_bytes, int) and size_bytes > 0:
+                if len(media_items) == 1 and size_bytes > hard_cap:
+                    return _error(
+                        f"源文件大小（{approx}{fmt_size_bytes(size_bytes)}）"
+                        f"超过安全硬上限（{fmt_size_bytes(hard_cap)}），无法下载",
+                        422,
+                    )
+                if len(media_items) == 1 and size_bytes > file_limit_bytes:
+                    over_size = True
+                    prompt_limit_bytes = file_limit_bytes
+                    limit_reasons.append(
+                        f"源文件大小（{approx}{fmt_size_bytes(size_bytes)}）"
+                        f"超过单文件大小上限（{fmt_size_bytes(file_limit_bytes)}）"
+                    )
+                elif share_limit_bytes > 0 and size_bytes > share_limit_bytes:
+                    over_size = True
+                    prompt_limit_bytes = share_limit_bytes
+                    limit_reasons.append(
+                        f"源文件总大小（{approx}{fmt_size_bytes(size_bytes)}）"
+                        f"超过单次总大小上限（{fmt_size_bytes(share_limit_bytes)}）"
+                    )
+            if duration_max > 0:
+                for item, _ in media_items:
+                    if isinstance(item, (VideoContent, AudioContent)) and item.duration and item.duration > duration_max:
+                        kind = "视频" if isinstance(item, VideoContent) else "音频"
+                        limit_reasons.append(
+                            f"{kind}时长（{fmt_duration(item.duration)}）超过上限（{fmt_duration(duration_max)}）"
+                        )
+                        break
+            if limit_reasons:
+                return _json_response({
+                    "status": "confirm_required",
+                    "reason": "size_limit" if over_size else "duration_limit",
+                    "reasons": limit_reasons,
+                    "message": "；".join(limit_reasons) + "。是否继续下载源文件？",
+                    "size_bytes": size_bytes,
+                    "limit_bytes": prompt_limit_bytes,
+                    "estimated": bool(desc.get("estimated")),
+                    "quality": desc.get("quality") or "",
+                    "media_count": len(media_items),
+                })
+
+        if force:
+            with override_media_limits(ignore_size=True, ignore_duration=True), share_download_budget(0):
+                outcomes = await asyncio.gather(
+                    *(task.get() for _, task in media_items),
+                    return_exceptions=True,
+                )
+        else:
+            with share_download_budget(share_mb):
+                outcomes = await asyncio.gather(
+                    *(task.get() for _, task in media_items),
+                    return_exceptions=True,
+                )
+
+        if not force:
+            for (item, _), outcome in zip(media_items, outcomes):
+                item_hard_cap = HARD_MAX_IMAGE_BYTES if isinstance(item, ImageContent) else HARD_MAX_MEDIA_BYTES
+                if isinstance(outcome, MediaSizeExceeded):
+                    if outcome.limit_bytes >= item_hard_cap:
+                        return _error(
+                            f"源文件超过安全硬上限（{fmt_size_bytes(outcome.limit_bytes)}），无法下载",
+                            422,
+                        )
+                    reason_text = outcome.user_message
+                    return _json_response({
+                        "status": "confirm_required",
+                        "reason": "size_limit",
+                        "reasons": [reason_text],
+                        "message": f"{reason_text}。是否忽略大小限制继续下载源文件？",
+                        "size_bytes": outcome.received_bytes,
+                        "limit_bytes": outcome.limit_bytes,
+                        "estimated": False,
+                        "quality": "",
+                        "media_count": len(media_items),
+                    })
+                if isinstance(outcome, ShareDownloadLimitExceeded):
+                    reason_text = str(outcome)
+                    return _json_response({
+                        "status": "confirm_required",
+                        "reason": "size_limit",
+                        "reasons": [reason_text],
+                        "message": f"{reason_text}。是否忽略大小限制继续下载源文件？",
+                        "size_bytes": None,
+                        "limit_bytes": getattr(outcome, "limit_bytes", None),
+                        "estimated": False,
+                        "quality": "",
+                        "media_count": len(media_items),
+                    })
+
+        media_files = plugin._history_media_files(result, plugin.cache_dir)
+        if not media_files:
+            return self._build_media_error(outcomes, force=force)
+
+        synced, err_resp = await self._sync_media_history(result, media_files, record, record_dict)
+        if err_resp is not None:
+            return err_resp
+
+        try:
+            paths, _ = await asyncio.to_thread(source_files, plugin.cache_dir, synced)
+            info = await asyncio.to_thread(download_info, plugin.cache_dir, synced)
+        except SourceFilesUnavailable as exc:
+            return _error(str(exc), 404)
+
+        total_bytes = sum(p.stat().st_size for p in paths)
+        failed_count = sum(1 for outcome in outcomes if isinstance(outcome, BaseException))
+        warning = (
+            f"部分源文件下载未完成（{failed_count} 个跳过或失败），将下载其余 {len(paths)} 个"
+            if failed_count
+            else ""
+        )
+        return _json_response({
+            "status": "ready",
+            "record_id": synced["id"],
+            "total_bytes": total_bytes,
+            "warning": warning,
+            **info,
+        })
+
     async def render_cached(self):
         """用内存里缓存的解析结果，按指定外观重新渲染（不重新联网解析）。"""
         body = await get_json_body()
@@ -1007,6 +1372,7 @@ class WebUIApi:
             "text": (result.text or "")[:1000],
             "detail": self.plugin._history_detail(result),
             "elapsed_ms": elapsed_ms,
+            "has_media": bool(self._collect_source_media(result)),
             "card": None,
         }
         if card is not None:

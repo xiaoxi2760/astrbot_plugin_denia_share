@@ -27,6 +27,7 @@ from ...base_parser import (
     PlatformEnum,
     handle,
 )
+from ...budget import is_ignoring_duration_limit, is_ignoring_size_limit
 from ...cookie_utils import ck2dict
 from ...data import ImageContent, MediaContent, Platform, platform_of
 from ...download import HARD_MAX_MEDIA_BYTES, validate_cached_media
@@ -99,6 +100,8 @@ class _UnusableOpus(ParseException):
 
 
 def _effective_video_limit_bytes(maximum_mb: int) -> int:
+    if is_ignoring_size_limit():
+        return HARD_MAX_MEDIA_BYTES
     try:
         mb = int(maximum_mb or 0)
     except (TypeError, ValueError):
@@ -623,7 +626,7 @@ class BilibiliParser(BaseParser):
             logger.debug("cid 为 None，跳过在线人数获取")
 
         limit_warnings: list[str] = []
-        if page.duration > pconfig.VIDEO_DURATION_MAXIMUM:
+        if not is_ignoring_duration_limit() and page.duration > pconfig.VIDEO_DURATION_MAXIMUM:
             limit_warnings.append(
                 f"⚠️ 视频时长({duration_str})超过限制({fmt_duration(pconfig.VIDEO_DURATION_MAXIMUM)})，不会下载视频"
             )
@@ -644,7 +647,7 @@ class BilibiliParser(BaseParser):
             return await self._fetch_ai_conclusion(info.bvid, cid, info.owner_mid, ck)
 
         async def download_video():
-            if page.duration > pconfig.VIDEO_DURATION_MAXIMUM:
+            if not is_ignoring_duration_limit() and page.duration > pconfig.VIDEO_DURATION_MAXIMUM:
                 raise IgnoreException
             output_path = pconfig.cache_dir / f"{info.bvid}-{page.index + 1}.mp4"
             if output_path.exists():
@@ -657,7 +660,7 @@ class BilibiliParser(BaseParser):
                 rights=info.rights,
                 cid=cid,
             )
-            if page.duration > pconfig.VIDEO_DURATION_MAXIMUM:
+            if not is_ignoring_duration_limit() and page.duration > pconfig.VIDEO_DURATION_MAXIMUM:
                 raise IgnoreException
 
             v_all = [v_url, *(v_backups or [])]

@@ -48,7 +48,7 @@ from .constants import COMMON_HEADER, DOWNLOAD_TIMEOUT
 from .exception import IgnoreException, DownloadException, DownloadTotalTimeout, MediaSizeExceeded
 from .budget import (
     check_download_deadline, check_share_download_budget, consume_share_download_bytes,
-    download_deadline, get_download_deadline, run_download,
+    download_deadline, get_download_deadline, is_ignoring_size_limit, run_download,
 )
 
 # 导入即修一次 NO_PROXY：httpx 0.28 解析不了 ``[::1]`` 这种方括号写法，
@@ -209,6 +209,8 @@ class _ConcurrencyGate:
 
 def validate_cached_media(path: Path, maximum_mb: int) -> Path:
     """平台直接复用完整媒体缓存时，同样执行当前体积上限。"""
+    if is_ignoring_size_limit():
+        return StreamDownloader._cached_within_limit(path, HARD_MAX_MEDIA_BYTES)
     configured = maximum_mb * 1024 * 1024
     limit = min(configured, HARD_MAX_MEDIA_BYTES) if configured > 0 else HARD_MAX_MEDIA_BYTES
     return StreamDownloader._cached_within_limit(path, limit)
@@ -437,6 +439,8 @@ class StreamDownloader:
         用户配置为 0（不限制）时**硬上限仍然生效** —— 否则「不限制」等于没闸，
         而媒体体积由远端决定（见 ``HARD_MAX_MEDIA_BYTES`` 处的说明）。
         """
+        if is_ignoring_size_limit():
+            return HARD_MAX_MEDIA_BYTES
         maximum_mb = getattr(self, "max_size_mb", 0)
         configured = maximum_mb * 1024 * 1024 if maximum_mb > 0 else 0
         if configured <= 0:
@@ -446,6 +450,8 @@ class StreamDownloader:
     @property
     def _image_max_bytes(self) -> int:
         """图片的生效上限 = min(用户配置, 图片硬上限)。"""
+        if is_ignoring_size_limit():
+            return HARD_MAX_IMAGE_BYTES
         configured = self.max_size_mb * 1024 * 1024 if self.max_size_mb > 0 else 0
         if configured <= 0:
             return HARD_MAX_IMAGE_BYTES

@@ -7,11 +7,13 @@ import {
   clear,
   card,
   toast,
+  confirmDialog,
   withBusy,
   previewFrame,
   placeholder,
   emptyBox,
   spinner,
+  fmtBytes,
   fmtMs,
 } from "../ui.js";
 import { createDiagnosticsPanel } from '../diagnostics.js';
@@ -39,6 +41,7 @@ export function createParseView(ctx) {
   let last = null;
   let custom = null;
   let busy = false;
+  let sourceBusy = false;
   const expandedTools = new Set();
 
   const elements = {};
@@ -160,7 +163,7 @@ export function createParseView(ctx) {
           class: "card-note",
           style: { marginTop: "10px" },
           text:
-            "视频不会在这里下载，只取标题/封面/统计等信息用于预览；" +
+            "解析预览默认不下载视频/音频本体，可在解析结果中主动下载源文件；" +
             "主题与布局只影响本次预览，不改动插件配置。",
         }),
         h("div", { class: "toolbar" }, [
@@ -226,6 +229,10 @@ export function createParseView(ctx) {
     const detail = last.detail || {};
     const cardInfo = last.card;
 
+    const hasMedia = last.has_media !== undefined
+      ? Boolean(last.has_media)
+      : Boolean((detail.image_count || 0) + (detail.video_count || 0) + (detail.audio_count || 0));
+
     const previewNode = cardInfo
       ? previewFrame(cardInfo.data_url, "预览生成失败")
       : placeholder("本次没有生成卡片（可能已在「卡片外观」里关闭渲染）");
@@ -255,6 +262,17 @@ export function createParseView(ctx) {
               onClick: () => downloadCard(),
             },
             "下载卡片原图",
+          ),
+          h(
+            "button",
+            {
+              class: "btn",
+              type: "button",
+              disabled: !hasMedia,
+              title: hasMedia ? "下载本次解析的原始媒体文件" : "当前解析结果没有可下载的源文件",
+              onClick: (event) => downloadSources(event.currentTarget),
+            },
+            "下载源文件",
           ),
         ]),
       ],
@@ -332,6 +350,63 @@ export function createParseView(ctx) {
       toast("已开始下载卡片", "ok");
     } catch (error) {
       toast(`下载失败：${error.message}`, "err");
+    }
+  }
+
+  async function downloadSources(button) {
+    if (!last || sourceBusy) return;
+    sourceBusy = true;
+    const current = last;
+    const inputUrl = (elements.urlInput?.value || "").trim();
+    const bodyBase = {
+      cache_key: current.cache_key || "",
+      record_id: current.record_id || "",
+      url: current.url || inputUrl,
+    };
+    let restore = withBusy(button, true, "获取源文件中…");
+    try {
+      let res = await ctx.api.post("parse/media", { ...bodyBase, force: false });
+      if (res && res.status === "confirm_required") {
+        restore();
+        restore = () => {};
+        const confirmed = await confirmDialog({
+          title: "源文件超出限制",
+          body: res.message || "源文件超出当前限制大小，是否继续下载？",
+          confirmText: "继续下载",
+        });
+        if (!confirmed) {
+          toast("已取消下载源文件");
+          return;
+        }
+        restore = withBusy(button, true, "超限下载中…");
+        res = await ctx.api.post("parse/media", { ...bodyBase, force: true });
+      }
+      if (!res || res.status !== "ready") {
+        throw new Error((res && res.message) || "源文件准备失败");
+      }
+      const recordId = res.record_id || current.record_id;
+      if (last === current && recordId && !last.record_id) {
+        last.record_id = recordId;
+      }
+      if (res.warning) {
+        toast(res.warning, "warn");
+      }
+      await ctx.api.download(
+        "cache/media/download",
+        { id: recordId, archive: res.archive ? 1 : undefined },
+        res.filename,
+      );
+      toast(
+        res.archive
+          ? `已开始下载源文件 ZIP（${res.file_count} 个）`
+          : `已开始下载源文件${res.total_bytes ? `（${fmtBytes(res.total_bytes)}）` : ""}`,
+        "ok",
+      );
+    } catch (error) {
+      toast(`源文件下载失败：${error.message}`, "err");
+    } finally {
+      sourceBusy = false;
+      restore();
     }
   }
 

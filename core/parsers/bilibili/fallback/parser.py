@@ -42,9 +42,10 @@ from ..access import (
     expand_bili_short_link,
     video_dedup_identity,
 )
+from ....budget import is_ignoring_duration_limit, is_ignoring_size_limit
 from ....data import Platform, platform_of
 from ....exception import DownloadTotalTimeout, MediaProcessException
-from ....download import validate_cached_media
+from ....download import HARD_MAX_MEDIA_BYTES, validate_cached_media
 from ....media_utils import ffmpeg_available
 from ....task import PathTask
 from .buvid import BuvidProvider, merge_cookie_header
@@ -71,11 +72,14 @@ _DURL_SAFE_BYTES_PER_SECOND = 700_000
 
 def _max_single_file_upgrade_bytes(pconfig) -> int:
     """结合体积上限与 durl 限速下载超时预算，计算 DASH 升级单文件 MP4 的安全字节上限。"""
-    try:
-        max_mb = int(getattr(pconfig, "VIDEO_SIZE_MAXIMUM_MB", 100) or 0)
-    except (TypeError, ValueError):
-        max_mb = 100
-    size_limit = max(0, max_mb) * 1024 * 1024
+    if is_ignoring_size_limit():
+        size_limit = HARD_MAX_MEDIA_BYTES
+    else:
+        try:
+            max_mb = int(getattr(pconfig, "VIDEO_SIZE_MAXIMUM_MB", 100) or 0)
+        except (TypeError, ValueError):
+            max_mb = 100
+        size_limit = max(0, max_mb) * 1024 * 1024
     try:
         timeout_sec = float(getattr(pconfig, "DOWNLOAD_MEDIA_TIMEOUT_SECONDS", 120) or 120)
     except (TypeError, ValueError):
@@ -266,7 +270,7 @@ class FallbackBilibiliParser(BaseParser):
 
         limit_warnings: List[str] = []
         duration_str = fmt_duration(page.duration)
-        if page.duration > pconfig.VIDEO_DURATION_MAXIMUM:
+        if not is_ignoring_duration_limit() and page.duration > pconfig.VIDEO_DURATION_MAXIMUM:
             limit_warnings.append(
                 f"⚠️ 视频时长({duration_str})超过限制("
                 f"{fmt_duration(pconfig.VIDEO_DURATION_MAXIMUM)})，不会下载视频"
@@ -479,7 +483,7 @@ class FallbackBilibiliParser(BaseParser):
         """取流 + 下载。备用路径拿不到流时给一句人话，而不是裸异常。"""
         from ....base_parser import DownloadException, IgnoreException
 
-        if page.duration > pconfig.VIDEO_DURATION_MAXIMUM:
+        if not is_ignoring_duration_limit() and page.duration > pconfig.VIDEO_DURATION_MAXIMUM:
             raise IgnoreException
 
         # **已有完整缓存直接用**：它已经是一个成品文件，不需要再合并、不需要

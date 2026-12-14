@@ -9,6 +9,7 @@ from urllib.parse import parse_qs, urlsplit
 from httpx import HTTPError, HTTPStatusError
 
 from ..base_parser import BaseParser, handle
+from ..budget import is_ignoring_duration_limit
 from ..config import get_config
 from ..data import Author, ParseResult, platform_of
 from ..download import StreamDownloader
@@ -70,7 +71,9 @@ class YouTubeParser(BaseParser):
         downloader = self.downloader
         video, audio, track_limits = select_streams(
             info,
-            duration_limit=get_config().VIDEO_DURATION_MAXIMUM,
+            duration_limit=(
+                24 * 3600 if is_ignoring_duration_limit() else get_config().VIDEO_DURATION_MAXIMUM
+            ),
             byte_limit=downloader._max_bytes,
             can_merge=ffmpeg_available(),
         )
