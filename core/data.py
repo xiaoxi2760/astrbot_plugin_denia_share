@@ -456,6 +456,7 @@ _HOST_TRACKING_PARAMS: dict[str, frozenset[str]] = {
     }),
     "weibo.com": frozenset({"from", "weibo_id"}),
     "coolapk.com": frozenset({"sharekey", "shareuid", "sharefrom"}),
+    "coolapk1s.com": frozenset({"sharekey", "shareuid", "sharefrom"}),
 }
 
 

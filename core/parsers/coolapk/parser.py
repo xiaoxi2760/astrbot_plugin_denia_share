@@ -5,21 +5,24 @@
 
 """酷安（CoolAPK）解析器。
 
-优先走酷安 App ``/v6/feed/detail`` 接口（字段稳定、覆盖全部动态类型）；
-接口受限或不可用时回退桌面版 SSR 页面（``#feed-detail``）解析。
+优先走酷安 App ``/v6/feed/detail`` 接口（字段稳定、覆盖全部动态类型并可拿原图）；
+接口受限或不可用时回退桌面版 SSR 页面（``#feed-detail``）解析，并原样保留 ``?s=`` 分享令牌。
 """
 
 from __future__ import annotations
 
+import asyncio
 import base64
 from datetime import datetime
 import hashlib
+import json
 import re
 import time
 from typing import ClassVar
+from urllib.parse import urlsplit
 import uuid
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, NavigableString
 
 from ...base_parser import BaseParser, PlatformEnum, handle
 from ...data import Platform, platform_of
@@ -37,6 +40,14 @@ _UNIT_SECONDS = {
     "月": 86400 * 30,
     "年": 86400 * 365,
 }
+_BAD_URL_CHARS_RE = re.compile(r"[\s\x00-\x1f\x7f\\]")
+
+_COOLAPK_URL_PATTERN = (
+    r"(?i)(?<![A-Za-z0-9_./:=?&%#@+~-])"
+    r"(?:https?://)?(?:(?:www|m)\.)?coolapk(?:1s)?\.com/"
+    r"(?P<kind>feed|picture|question|vote)/(?P<feed_id>\d{1,32})(?!\d)"
+    r"(?P<query>\?[A-Za-z0-9._~%!$&()*+,;=:/?@#-]+)?"
+)
 
 # 桌面端网页仅在桌面 UA 下输出 #feed-detail SSR DOM。
 DESKTOP_UA = (
@@ -72,6 +83,7 @@ def _api_headers() -> dict[str, str]:
         "X-Sdk-Int": "29",
         "X-Sdk-Locale": "zh-CN",
         "X-App-Version": "11.0",
+        "X-Api-Version": "11",
         "X-App-Code": "2101202",
         "User-Agent": _APP_UA,
     }
@@ -104,13 +116,43 @@ def _parse_relative_time(text: str) -> int | None:
 
 def _normalize_coolapk_url(src: str | None) -> str | None:
     text = str(src or "").strip()
-    if not text:
+    if not text or _BAD_URL_CHARS_RE.search(text):
         return None
     if text.startswith("//"):
         text = f"https:{text}"
-    if text.startswith("http://image.coolapk.com"):
-        text = "https://" + text[len("http://"):]
+    if text.startswith("http://"):
+        host = (urlsplit(text).hostname or "").lower()
+        if host in ("coolapk.com", "coolapkmarket.com") or host.endswith(
+            (".coolapk.com", ".coolapkmarket.com")
+        ):
+            text = "https://" + text[len("http://"):]
     return text
+
+
+def _replace_br_tags(container) -> None:
+    """将 ``<br>`` 转为换行；若紧随其后的文本节点已以换行开头（如 PHP ``nl2br`` 输出的 ``<br/>\\n``），只移除标签避免多出一层空行。"""
+    for br in container.find_all("br"):
+        nxt = br.next_sibling
+        if isinstance(nxt, NavigableString) and nxt.startswith(("\n", "\r\n")):
+            br.decompose()
+        else:
+            br.replace_with("\n")
+
+
+def _tidy_blank_lines(text: str) -> str:
+    """将连续空行压成最多一行并去掉行尾空白，保留原有换行。"""
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = [line.rstrip() for line in text.split("\n")]
+    tidied: list[str] = []
+    blank = False
+    for line in lines:
+        if line:
+            blank = False
+            tidied.append(line)
+        elif not blank and tidied:
+            blank = True
+            tidied.append("")
+    return "\n".join(tidied).strip()
 
 
 def _html_message_to_text(raw_html: str) -> str | None:
@@ -118,12 +160,75 @@ def _html_message_to_text(raw_html: str) -> str | None:
     if not raw_html:
         return None
     soup = BeautifulSoup(raw_html, "html.parser")
-    for br in soup.find_all("br"):
-        br.replace_with("\n")
+    _replace_br_tags(soup)
     for emoji in soup.find_all("img", class_="feed-emoji"):
         emoji.replace_with(f"[{emoji.get('alt', '')}]")
-    text = soup.get_text().strip()
+    text = _tidy_blank_lines(soup.get_text())
     return text or None
+
+
+def _parse_raw_output_blocks(raw_output: str | None) -> tuple[str | None, list[str]]:
+    """解析酷安长图文 ``message_raw_output`` JSON 数组，返回 (正文, 内嵌图片列表)。"""
+    if not raw_output:
+        return None, []
+    try:
+        raw = json.loads(raw_output)
+    except ValueError:
+        return None, []
+    if not (
+        isinstance(raw, list)
+        and raw
+        and all(
+            isinstance(item, dict) and item.get("type") in {"text", "image", "shareUrl"}
+            for item in raw
+        )
+    ):
+        return None, []
+
+    text_parts: list[str] = []
+    image_urls: list[str] = []
+    for item in raw:
+        kind = item["type"]
+        if kind == "text":
+            msg = item.get("message")
+            if isinstance(msg, str) and msg.strip():
+                text_parts.append(msg)
+        elif kind == "image":
+            if url := _normalize_coolapk_url(item.get("url") or item.get("uri")):
+                image_urls.append(url)
+            caption = item.get("description")
+            if isinstance(caption, str) and caption.strip():
+                text_parts.append(caption.strip())
+        else:
+            title = item.get("title")
+            if isinstance(title, str) and title.strip():
+                text_parts.append(title.strip())
+            link = item.get("url")
+            if isinstance(link, str) and link.strip():
+                text_parts.append(link.strip())
+
+    text = _tidy_blank_lines("\n".join(text_parts)) or None
+    return text, image_urls
+
+
+def _dedupe_urls(raw_urls: list[str]) -> list[str]:
+    seen: set[str] = set()
+    urls: list[str] = []
+    for raw in raw_urls:
+        norm = _normalize_coolapk_url(raw)
+        if not norm or norm in seen:
+            continue
+        seen.add(norm)
+        urls.append(norm)
+    return urls
+
+
+def _strip_page_title_suffix(page_title: str | None) -> str | None:
+    title = (page_title or "").strip()
+    for suffix in (" - 酷安", "-酷安"):
+        if title.endswith(suffix):
+            title = title[: -len(suffix)].strip()
+    return title or None
 
 
 class CoolapkParser(BaseParser):
@@ -133,26 +238,35 @@ class CoolapkParser(BaseParser):
 
     def __init__(self, downloader):
         super().__init__(downloader)
-        self.headers["User-Agent"] = DESKTOP_UA
-        self.headers["Referer"] = "https://www.coolapk.com/"
+        self.headers.update(
+            {
+                "User-Agent": DESKTOP_UA,
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.5",
+                "Accept-Language": "zh-CN,zh;q=0.9",
+                "Referer": "https://www.coolapk.com/",
+            }
+        )
 
     @classmethod
     def dedup_identity(cls, searched: re.Match[str]) -> str | None:
         feed_id = searched.groupdict().get("feed_id")
         return f"coolapk:feed:{feed_id}" if feed_id else None
 
-    @handle("coolapk.com", r"(?:https?://)?(?:(?:www|m)\.)?coolapk\.com/(?:feed|picture)/(?P<feed_id>\d+)")
+    @handle("coolapk1s.com", _COOLAPK_URL_PATTERN)
+    @handle("coolapk.com", _COOLAPK_URL_PATTERN)
     async def _parse(self, searched: re.Match[str]):
         feed_id = searched.group("feed_id")
-        url = f"https://www.coolapk.com/feed/{feed_id}"
+        query = searched.group("query") or ""
+        canonical_url = f"https://www.coolapk.com/feed/{feed_id}"
+        fetch_url = f"{canonical_url}{query}"
 
         try:
-            return await self._parse_by_api(feed_id, url)
+            return await self._parse_by_api(feed_id, canonical_url)
         except Exception as exc:
             from astrbot.api import logger
 
             logger.warning(f"[denia_share] 酷安 App 接口解析失败，回退桌面网页解析: {type(exc).__name__}")
-        return await self._parse_by_webpage(url)
+        return await self._parse_by_webpage(fetch_url, canonical_url)
 
     async def _parse_by_api(self, feed_id: str, url: str):
         api_url = f"https://api2.coolapk.com/v6/feed/detail?id={feed_id}"
@@ -168,14 +282,22 @@ class CoolapkParser(BaseParser):
             raise ParseException("酷安接口未返回动态内容")
         return self._collect_api_result(payload.data, url)
 
-    def _collect_api_result(self, feed: FeedInfo, url: str):
-        raw_images = [u for u in feed.picArr if u]
-        if not raw_images and feed.pic:
-            raw_images = [feed.pic]
-        image_urls = [u for raw in raw_images if (u := _normalize_coolapk_url(raw))]
+    def _collect_api_result(
+        self,
+        feed: FeedInfo,
+        url: str | None,
+        *,
+        include_repost: bool = True,
+    ):
+        raw_text, inline_images = _parse_raw_output_blocks(feed.message_raw_output)
+        attachment_images = [u for u in feed.picArr if u]
+        if not attachment_images and feed.pic:
+            attachment_images = [feed.pic]
+        image_urls = _dedupe_urls([*inline_images, *attachment_images])
 
         avatar_url = _normalize_coolapk_url(feed.userAvatar)
-        author = self.create_author(feed.username or "酷安用户", avatar_url)
+        device = (feed.device_title or "").strip() or None
+        author = self.create_author(feed.username or "酷安用户", avatar_url, device)
 
         stats_map = {
             "👍": feed.likenum,
@@ -187,7 +309,18 @@ class CoolapkParser(BaseParser):
 
         contents = self.create_images(image_urls)
         title = (feed.message_title or "").strip() or None
-        text = _html_message_to_text(feed.message or "")
+        text = raw_text if raw_text is not None else _html_message_to_text(feed.message or "")
+
+        repost = None
+        if include_repost and feed.sourceFeed is not None:
+            source_id = str(feed.sourceFeed.id or "").strip()
+            source_url = f"https://www.coolapk.com/feed/{source_id}" if source_id.isdigit() else None
+            candidate = self._collect_api_result(
+                feed.sourceFeed, source_url, include_repost=False
+            )
+            if candidate.title or candidate.text or candidate.contents:
+                repost = candidate
+
         return self.result(
             title=title,
             text=text,
@@ -195,6 +328,7 @@ class CoolapkParser(BaseParser):
             url=url,
             contents=contents,
             author=author,
+            repost=repost,
             extra={
                 "content_type": "图文" if contents else "动态",
                 "stats_line": stats_line,
@@ -202,46 +336,73 @@ class CoolapkParser(BaseParser):
             },
         )
 
-    async def _parse_by_webpage(self, url: str):
-        async with self.new_client(headers=self.headers) as client:
-            response = await client.get(url)
-            if response.status_code == 404:
-                raise ParseException("酷安动态不存在或已被删除")
-            response.raise_for_status()
-        soup = BeautifulSoup(response.text, "html.parser")
-        detail = soup.select_one("#feed-detail") or soup
-        return self._collect_webpage_result(detail, url)
+    async def _parse_by_webpage(self, fetch_url: str, canonical_url: str):
+        has_query = "?" in fetch_url
+        max_attempts = 2 if has_query else 1
+        for attempt in range(max_attempts):
+            async with self.new_client(headers=self.headers) as client:
+                response = await client.get(fetch_url)
+                if response.status_code in (400, 404):
+                    raise ParseException("酷安动态不存在或已被删除")
+                response.raise_for_status()
+            soup = BeautifulSoup(response.text, "html.parser")
+            detail = soup.select_one("#feed-detail")
+            if detail is not None:
+                page_title = soup.title.get_text(strip=True) if soup.title else None
+                return self._collect_webpage_result(
+                    detail, canonical_url, page_title=page_title
+                )
+            if attempt + 1 < max_attempts:
+                await asyncio.sleep(0.5)
+        raise ParseException("酷安动态仅能在 App 内查看，网页端未提供内容")
 
-    def _collect_webpage_result(self, detail, url: str):
+    def _collect_webpage_result(
+        self,
+        detail,
+        url: str,
+        *,
+        page_title: str | None = None,
+    ):
         author = None
         timestamp: int | None = None
-        userinfo = detail.select_one(".userinfo-item")
-        if userinfo:
-            avatar = userinfo.select_one(".avatar-item img")
-            name_tag = userinfo.select_one(".username-item p")
-            meta_tag = name_tag.find_next_sibling("p") if name_tag else None
-            if name_tag:
+        userinfo = (
+            detail.select_one(".userinfo-item")
+            or detail.select_one(".common-userinfo-group")
+            or detail
+        )
+        avatar = userinfo.select_one(".avatar-item img")
+        username_box = userinfo.select_one(".username-item")
+        if username_box:
+            paragraphs = username_box.find_all("p")
+            name = paragraphs[0].get_text(strip=True) if paragraphs else ""
+            meta_tag = paragraphs[1] if len(paragraphs) > 1 else None
+            if name:
                 timestamp = _parse_relative_time(meta_tag.get_text()) if meta_tag else None
-                avatar_url = _normalize_coolapk_url(avatar.get("src")) if avatar else None
-                author = self.create_author(name_tag.get_text(strip=True), avatar_url)
+                device_tag = meta_tag.find("span") if meta_tag else None
+                device = device_tag.get_text(" ", strip=True) if device_tag else None
+                avatar_src = (avatar.get("src") or avatar.get("data-src")) if avatar else None
+                avatar_url = _normalize_coolapk_url(avatar_src)
+                author = self.create_author(name, avatar_url, device or None)
 
         text: str | None = None
         message = detail.select_one(".feed-message")
         if message:
-            for p in message.find_all("p"):
-                for br in p.find_all("br"):
-                    br.replace_with("\n")
-                for emoji in p.find_all("img", class_="feed-emoji"):
-                    emoji.replace_with(f"[{emoji.get('alt', '')}]")
-            text = message.get_text().strip() or None
+            _replace_br_tags(message)
+            for emoji in message.find_all("img", class_="feed-emoji"):
+                emoji.replace_with(f"[{emoji.get('alt', '')}]")
+            text = _tidy_blank_lines(message.get_text()) or None
 
-        image_urls: list[str] = []
-        for img in detail.select(".message-image-group img.message-image"):
-            if norm := _normalize_coolapk_url(img.get("src")):
-                image_urls.append(norm)
+        image_urls = _dedupe_urls(
+            [
+                img.get("src") or img.get("data-src") or ""
+                for img in detail.select(".message-image-group img.message-image")
+            ]
+        )
 
         if not text and not image_urls:
             raise ParseException("酷安动态仅能在 App 内查看，网页端未提供内容")
+
+        title = _strip_page_title_suffix(page_title) if (not text and image_urls) else None
 
         stats_map: dict[str, int] = {}
         for key, cls in (("👍", "feed-like"), ("💬", "feed-reply"), ("⭐", "feed-favorite")):
@@ -255,6 +416,7 @@ class CoolapkParser(BaseParser):
 
         contents = self.create_images(image_urls)
         return self.result(
+            title=title,
             text=text,
             timestamp=timestamp,
             url=url,

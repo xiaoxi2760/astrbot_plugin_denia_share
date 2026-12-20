@@ -11,13 +11,16 @@ from msgspec.json import Decoder
 
 
 class FeedInfo(Struct, kw_only=True):
+    id: int | str | None = None
     entityType: str | None = None
+    feedType: str | None = None
     username: str = ""
     userAvatar: str | None = None
     dateline: int | None = None
     dateline_text: str | None = None
     message: str | None = None
     message_title: str | None = None
+    message_raw_output: str | None = None
     picArr: list[str] = field(default_factory=list)
     pic: str | None = None
     likenum: int = 0
@@ -27,11 +30,15 @@ class FeedInfo(Struct, kw_only=True):
     viewnum: int = 0
     feedTypeName: str | None = None
     device_title: str | None = None
+    forwardid: str | int | None = None
+    sourceFeed: "FeedInfo | None" = None
 
 
 class FeedResponse(Struct, kw_only=True):
     """``/v6/feed/detail`` 响应信封，动态主体在 ``data`` 键下。"""
 
+    status: int | None = None
+    message: str | None = None
     data: FeedInfo | None = None
 
 

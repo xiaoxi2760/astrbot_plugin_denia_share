@@ -131,7 +131,10 @@ GITHUB_PATTERN = re.compile(r"github\.com/[\w.\-]+/[\w.\-]+")
 PIXIV_PATTERN = re.compile(r"pixiv\.net/(?:artworks|i/|member_illust)")
 STEAM_PATTERN = re.compile(r"store\.steampowered\.com")
 XIAOHEIHE_PATTERN = re.compile(r"https?://(?:(?:www|api)\.)?xiaoheihe\.cn/", re.I)
-COOLAPK_PATTERN = re.compile(r"(?:(?:www|m)\.)?coolapk\.com/(?:feed|picture)/\d+")
+COOLAPK_PATTERN = re.compile(
+    r"(?:(?:www|m)\.)?coolapk(?:1s)?\.com/(?:feed|picture|question|vote)/\d+",
+    re.I,
+)
 
 URL_PATTERN = re.compile(r"https?://[^\s'\"<>]+")
 
